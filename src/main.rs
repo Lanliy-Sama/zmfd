@@ -1,7 +1,6 @@
 //! agentmore2api —— agentmore.chatglm.cn（对话模式）反向网关。
 //!
 //! 提供三种协议入口：
-//!   POST /v1/chat/completions   OpenAI Chat Completions
 //!   POST /v1/responses          OpenAI Responses
 //!   POST /v1/messages           Anthropic Messages
 //! 每次调用都会新建上游对话，完整上下文以 Markdown 文件附件形式发送；
@@ -26,7 +25,7 @@ use axum::http::HeaderMap;
 use axum::middleware::{self, Next};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
-use axum::{Json, Router};
+use axum::Router;
 use error::GatewayError;
 use state::AppState;
 use std::path::PathBuf;
@@ -103,8 +102,6 @@ async fn async_main(host_override: Option<String>, port_override: Option<u16>, c
         .route("/api/login", post(panel::api_login))
         .route("/api/status", get(panel::api_status))
         .route("/api/test", post(panel::api_test))
-        .route("/v1/models", get(api_models))
-        .route("/v1/chat/completions", post(api_chat_completions))
         .route("/v1/responses", post(api_responses))
         .route("/v1/messages", post(api_messages))
         .route("/v1/messages/count_tokens", post(api_messages_count))
@@ -180,27 +177,6 @@ fn check_api_auth(state: &AppState, headers: &HeaderMap) -> Result<(), GatewayEr
             "缺少或错误的 API Key（Authorization: Bearer <key> 或 x-api-key: <key>）",
         ))
     }
-}
-
-async fn api_models(
-    axum::extract::State(state): axum::extract::State<Arc<AppState>>,
-    headers: HeaderMap,
-) -> Response {
-    if let Err(e) = check_api_auth(&state, &headers) {
-        return proto::openai_chat::json_error(&e);
-    }
-    Json(proto::openai_chat::models_response(&state.config())).into_response()
-}
-
-async fn api_chat_completions(
-    axum::extract::State(state): axum::extract::State<Arc<AppState>>,
-    headers: HeaderMap,
-    body: Bytes,
-) -> Response {
-    if let Err(e) = check_api_auth(&state, &headers) {
-        return proto::openai_chat::json_error(&e);
-    }
-    proto::openai_chat::handle(state, body).await
 }
 
 async fn api_responses(

@@ -359,13 +359,13 @@ pub struct UpParsed {
     pub conversation_id: Option<String>,
     pub history_id: Option<String>,
     pub status: String,
-    /// 正文增量（仅调试/兼容观察；标准协议输出以 text_full 为准）。
+    /// 可实时追加到标准 SSE 的正文增量。
     pub text: String,
-    /// 思考链增量（仅调试/兼容观察）。
+    /// 可实时追加到标准 SSE 的思考链增量。
     pub reasoning: String,
-    /// 本帧处理后的正文权威全文（含模型对已推送内容的修正）。
+    /// 上游当前权威全文（调试用；已实时发送的前缀不可撤回）。
     pub text_full: String,
-    /// 本帧处理后的思考链权威全文。
+    /// 上游当前思考链权威全文（调试用）。
     pub reasoning_full: String,
     pub error_text: String,
     pub error_code: Option<i64>,
@@ -379,18 +379,21 @@ impl UpParsed {
     }
 }
 
-/// 上游 SSE 流解析器：处理「增量帧 + 累积快照帧」混合推送，产出干净的增量。
+/// 上游 SSE 流解析器：处理「增量帧 + 累积快照帧」混合推送，产出实时可追加的增量。
 ///
 /// 帧语义（完整帧捕获确认，确定性规则）：
 ///   part.status == "init"  => 帧内容为增量（追加）；
 ///   part.status == "finish" => 帧内容为该 logic_id 的累积全量（替换）；
 ///   帧 meta_data 的 if_increase_push / full 显式标志优先于 part.status。
+///
+/// 标准 SSE 没有“撤回已发送 delta”的能力。快照收缩/等长修正不会回放；
+/// 只有新权威全文仍是已发送前缀的延长时，才把缺失后缀作为增量发出。
 pub struct UpstreamParser {
     order: Vec<String>,
     text: HashMap<String, String>,
     reasoning: HashMap<String, String>,
-    sent_text: HashMap<String, usize>,
-    sent_reasoning: HashMap<String, usize>,
+    emitted_text: HashMap<String, String>,
+    emitted_reasoning: HashMap<String, String>,
 }
 
 impl UpstreamParser {
@@ -399,8 +402,8 @@ impl UpstreamParser {
             order: Vec::new(),
             text: HashMap::new(),
             reasoning: HashMap::new(),
-            sent_text: HashMap::new(),
-            sent_reasoning: HashMap::new(),
+            emitted_text: HashMap::new(),
+            emitted_reasoning: HashMap::new(),
         }
     }
 
@@ -535,16 +538,9 @@ impl UpstreamParser {
                                 frame_append(&mut frame_reasoning, &logic_id, &t, is_snapshot);
                             }
                         }
-                        "execution_output" => {
-                            if let Some(t) = str_field(block, "content") {
-                                frame_append(&mut frame_text, &logic_id, &t, is_snapshot);
-                            }
-                        }
-                        "code" => {
-                            if let Some(t) = str_field(block, "code") {
-                                let fenced = format!("```python\n{t}\n```");
-                                frame_append(&mut frame_text, &logic_id, &fenced, is_snapshot);
-                            }
+                        "execution_output" | "code" => {
+                            // 附件工作流的内部执行输出不是对话回复；消费它会把
+                            // 半截改写/工具结果拼到正文尾部，造成尾部残留。
                         }
                         // tool_calls / tool_result / image / file / dir 等平台内部块不消费。
                         _ => {}
@@ -592,32 +588,33 @@ impl UpstreamParser {
             self.reasoning.insert(id.clone(), merged);
         }
 
-        // 差分出增量（按字符，与官方前端一致），同时维护权威全文。
-        // 快照收缩/等长修正不能只对齐计数：标准流式协议没有“撤回已发送
-        // delta”的能力，管线必须在收尾使用 text_full/reasoning_full 重放，
-        // 否则模型重写会造成截断或尾部标点错位。
+        // 差分出实时增量，同时保留上游权威全文供调试。
+        // 只有权威全文是“已发送前缀 + 缺失后缀”时才追加；收缩/改写不回放，
+        // 避免把旧段重新拼到流末尾。
         for id in &self.order {
             if let Some(full) = self.text.get(id) {
-                let total = full.chars().count();
-                let prev = self.sent_text.get(id).copied().unwrap_or(0);
-                if total > prev {
-                    let delta: String = full.chars().skip(prev).collect();
-                    self.sent_text.insert(id.clone(), total);
+                let emitted = self
+                    .emitted_text
+                    .get(id)
+                    .cloned()
+                    .unwrap_or_default();
+                if full.starts_with(&emitted) && full.chars().count() > emitted.chars().count() {
+                    let delta: String = full.chars().skip(emitted.chars().count()).collect();
+                    self.emitted_text.insert(id.clone(), full.clone());
                     ev.text.push_str(&delta);
-                } else if total < prev {
-                    self.sent_text.insert(id.clone(), total);
                 }
                 ev.text_full.push_str(full);
             }
             if let Some(full) = self.reasoning.get(id) {
-                let total = full.chars().count();
-                let prev = self.sent_reasoning.get(id).copied().unwrap_or(0);
-                if total > prev {
-                    let delta: String = full.chars().skip(prev).collect();
-                    self.sent_reasoning.insert(id.clone(), total);
+                let emitted = self
+                    .emitted_reasoning
+                    .get(id)
+                    .cloned()
+                    .unwrap_or_default();
+                if full.starts_with(&emitted) && full.chars().count() > emitted.chars().count() {
+                    let delta: String = full.chars().skip(emitted.chars().count()).collect();
+                    self.emitted_reasoning.insert(id.clone(), full.clone());
                     ev.reasoning.push_str(&delta);
-                } else if total < prev {
-                    self.sent_reasoning.insert(id.clone(), total);
                 }
                 ev.reasoning_full.push_str(full);
             }
@@ -728,6 +725,57 @@ mod tests {
         cfg.upstream.chat_mode = "chat_agent".to_string();
         cfg.normalize();
         assert_eq!(cfg.upstream.chat_mode, "chat");
+    }
+
+    #[test]
+    fn parser_streams_extensions_but_not_rewrites() {
+        let mut parser = UpstreamParser::new();
+        let frames = [
+            json!({
+                "parts": [{
+                    "logic_id": "answer",
+                    "content": [{"type": "text", "text": "ABC!"}],
+                    "status": "init",
+                }],
+                "status": "init",
+                "meta_data": {"if_increase_push": true},
+            }).to_string(),
+            json!({
+                "parts": [{
+                    "logic_id": "answer",
+                    "content": [{"type": "text", "text": "ABC!"}],
+                    "status": "finish",
+                }],
+                "status": "init",
+                "meta_data": {"if_increase_push": false},
+            }).to_string(),
+            json!({
+                "parts": [{
+                    "logic_id": "answer",
+                    "content": [{"type": "text", "text": "AB"}],
+                    "status": "finish",
+                }],
+                "status": "init",
+                "meta_data": {"if_increase_push": false},
+            }).to_string(),
+            json!({
+                "parts": [{
+                    "logic_id": "answer",
+                    "content": [{"type": "execution_output", "content": "半截旧输出"}],
+                    "status": "finish",
+                }],
+                "status": "finish",
+                "meta_data": {"if_increase_push": false},
+            }).to_string(),
+        ];
+        let mut all_text = String::new();
+        for line in frames {
+            let ev = parser
+                .parse_line(&format!("data: {line}"))
+                .expect("parse upstream frame");
+            all_text.push_str(&ev.text);
+        }
+        assert_eq!(all_text, "ABC!");
     }
 
     #[test]

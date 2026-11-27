@@ -59,7 +59,7 @@
 
 <div class="wrap">
   <h1>agentmore2api 配置面板</h1>
-  <div class="sub">agentmore.chatglm.cn（对话模式）反向网关 · OpenAI Chat Completions / OpenAI Responses / Anthropic Messages · 每次调用新建会话并以文件发送上下文</div>
+  <div class="sub">agentmore.chatglm.cn（对话模式）反向网关 · OpenAI Responses / Anthropic Messages · 每次调用新建会话并以附件发送上下文</div>
 
   <div class="pills" id="statusPills">
     <span class="pill">版本 <b id="pVer">-</b></span>
@@ -127,12 +127,7 @@
       </div>
       <label>X-Sign 签名密钥（官方前端公开常量）</label>
       <input type="text" id="f_sign_secret" />
-      <label>上下文投递方式</label>
-      <select id="f_context_send_mode">
-        <option value="file">file（上传为附件，推荐）</option>
-        <option value="inline">inline（压平进消息文本）</option>
-      </select>
-      <label>上下文最大字符数（超出截断）</label>
+      <label>上下文最大字符数（附件超出截断）</label>
       <input type="number" id="f_max_context_chars" />
       <div class="row">
         <div>
@@ -159,8 +154,6 @@
 
     <div class="card">
       <h2>模型与安全</h2>
-      <label>对外的模型列表（每行一个，/v1/models 展示）</label>
-      <textarea id="f_models"></textarea>
       <label>模型别名（每行 “别名=上游模型”）</label>
       <textarea id="f_model_aliases" placeholder="gpt-4o=glm-5.3"></textarea>
       <label>未知模型策略</label>
@@ -245,7 +238,6 @@
     $('f_selected_model').value = c.upstream.selected_model;
     $('f_upload_from').value = c.upstream.upload_from;
     $('f_sign_secret').value = c.upstream.sign_secret;
-    $('f_context_send_mode').value = c.upstream.context_send_mode;
     $('f_max_context_chars').value = c.upstream.max_context_chars;
     $('f_stream_idle_timeout_secs').value = c.upstream.stream_idle_timeout_secs;
     $('f_total_timeout_secs').value = c.upstream.total_timeout_secs;
@@ -254,7 +246,6 @@
     $('f_debug_log').checked = !!c.debug_log;
     $('f_accounts').value = lines(c.accounts);
     $('f_guest_fallback').checked = !!c.guest_fallback;
-    $('f_models').value = lines(c.models);
     $('f_model_aliases').value = aliasLines(c.model_aliases);
     $('f_unknown_model_policy').value = c.unknown_model_policy || 'default';
     $('f_api_keys').value = lines(c.api_keys);
@@ -276,7 +267,6 @@
         selected_model: $('f_selected_model').value.trim(),
         upload_from: $('f_upload_from').value.trim(),
         sign_secret: $('f_sign_secret').value.trim(),
-        context_send_mode: $('f_context_send_mode').value,
         max_context_chars: parseInt($('f_max_context_chars').value, 10) || 200000,
         stream_idle_timeout_secs: parseInt($('f_stream_idle_timeout_secs').value, 10) || 90,
         total_timeout_secs: parseInt($('f_total_timeout_secs').value, 10) || 900,
@@ -286,7 +276,6 @@
       debug_log: $('f_debug_log').checked,
       accounts: toLines($('f_accounts').value),
       guest_fallback: $('f_guest_fallback').checked,
-      models: toLines($('f_models').value),
       model_aliases: toAliasMap($('f_model_aliases').value),
       unknown_model_policy: $('f_unknown_model_policy').value,
       api_keys: toLines($('f_api_keys').value),

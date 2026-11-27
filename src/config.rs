@@ -34,8 +34,6 @@ pub struct UpstreamConfig {
     pub delete_conversation: bool,
     /// 上传文件时的 from 字段（官方前端固定为 claw）。
     pub upload_from: String,
-    /// 上下文投递方式：file = 上传为附件；inline = 压平进消息文本。
-    pub context_send_mode: String,
     /// 上下文文件最大字符数（超出截断）。
     pub max_context_chars: usize,
     /// SSE 相邻数据包最大空闲秒数（超时判定流已死）。
@@ -57,7 +55,6 @@ impl UpstreamConfig {
             selected_model: "glm-5.3".to_string(),
             delete_conversation: true,
             upload_from: "claw".to_string(),
-            context_send_mode: "file".to_string(),
             max_context_chars: 200_000,
             stream_idle_timeout_secs: 90,
             total_timeout_secs: 900,
@@ -84,8 +81,6 @@ pub struct Config {
     pub accounts: Vec<String>,
     /// 无账号时是否回退到游客令牌。
     pub guest_fallback: bool,
-    /// /v1/models 暴露的模型列表。
-    pub models: Vec<String>,
     /// 模型别名映射：客户端模型名 -> 上游 selected_model。
     pub model_aliases: BTreeMap<String, String>,
     /// 未知模型策略：default = 映射到 selected_model；passthrough = 原样传给上游。
@@ -109,7 +104,6 @@ impl Default for Config {
             upstream: UpstreamConfig::with_defaults(),
             accounts: Vec::new(),
             guest_fallback: true,
-            models: vec!["glm-5.3".to_string(), "glm-5.3-flash".to_string()],
             model_aliases: BTreeMap::new(),
             unknown_model_policy: "default".to_string(),
             proxy: String::new(),
@@ -153,10 +147,6 @@ impl Config {
         }
         self.api_keys = clean_lines(&self.api_keys);
         self.accounts = clean_lines(&self.accounts);
-        self.models = clean_lines(&self.models);
-        if self.models.is_empty() {
-            self.models = vec!["glm-5.3".to_string(), "glm-5.3-flash".to_string()];
-        }
         self.model_aliases.retain(|k, v| !k.trim().is_empty() && !v.trim().is_empty());
         let p = self.unknown_model_policy.as_str();
         if p != "default" && p != "passthrough" {
@@ -180,14 +170,10 @@ impl Config {
             self.upstream.assistant_id = DEFAULT_ASSISTANT_ID.to_string();
         }
         // 只允许普通对话模式：旧配置里的 chat_agent 会在加载/保存时迁移，
-        // 避免误触发消耗积分的任务链路。
+        // 避免误触发消耗积分的任务链路。上下文固定附件投递，没有内联模式。
         self.upstream.chat_mode = "chat".to_string();
         if self.upstream.upload_from.trim().is_empty() {
             self.upstream.upload_from = "claw".to_string();
-        }
-        let m = self.upstream.context_send_mode.as_str();
-        if m != "file" && m != "inline" {
-            self.upstream.context_send_mode = "file".to_string();
         }
         if self.upstream.max_context_chars < 2_000 {
             self.upstream.max_context_chars = 2_000;

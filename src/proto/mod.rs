@@ -1,7 +1,6 @@
 //! 协议层共享的规范请求/消息类型与通用提取函数。
 
 pub mod anthropic;
-pub mod openai_chat;
 pub mod responses_api;
 
 use crate::error::GatewayError;
@@ -61,8 +60,6 @@ pub struct CanonRequest {
     pub stream: bool,
     /// 上游思考强度：low | high | max（已映射）。
     pub effort: String,
-    /// OpenAI chat：stream_options.include_usage。
-    pub include_usage: bool,
 }
 
 impl CanonRequest {
@@ -75,7 +72,6 @@ impl CanonRequest {
             tool_choice_name: String::new(),
             stream: false,
             effort: "high".to_string(),
-            include_usage: false,
         }
     }
 

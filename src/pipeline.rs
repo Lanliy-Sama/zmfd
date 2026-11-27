@@ -126,57 +126,42 @@ async fn pipeline_inner(
     let (token, slot, source) = state.tokens.get_access_token(state).await?;
     eprintln!("[zmfd] upstream slot={slot} source={source} model={selected_model} effort={effort}");
 
-    // 3. 上下文投递（双附件）：附件 1 = 对话上下文，附件 2 = 工具定义（仅当有工具）。
-    //    槽位被上游拒绝过附件或配置为内联时直接内联（Schema 随文本携带）。
-    let can_attach = state.tokens.slot_can_attach(slot).await;
-    let mut uploaded: Vec<UploadedFile> = Vec::new();
-    let mut tools_doc_attached = false;
-    if can_attach && cfg.upstream.context_send_mode != "inline" {
-        let ts = now_ms();
-        match upstream::upload_context_file(
+    // 3. 上下文投递（强制双附件）：附件 1 = 对话上下文，附件 2 = 工具定义（仅当有工具）。
+    //    没有内联模式；上下文上传失败时重试附件，最终把错误返回给客户端。
+    let ts = now_ms();
+    let context_file = upload_attachment(
+        state,
+        &token,
+        &format!("context-{ts}.md"),
+        doc.clone().into_bytes(),
+        3,
+    )
+    .await?;
+    let mut uploaded: Vec<UploadedFile> = vec![context_file];
+    let mut tools_doc_attached = true;
+    if !tools_doc.is_empty() {
+        match upload_attachment(
             state,
             &token,
-            &format!("context-{ts}.md"),
-            doc.clone().into_bytes(),
+            &format!("tools-{ts}.md"),
+            tools_doc.clone().into_bytes(),
+            2,
         )
         .await
         {
-            Ok(f) => {
-                uploaded.push(f);
-                if !tools_doc.is_empty() {
-                    match upstream::upload_context_file(
-                        state,
-                        &token,
-                        &format!("tools-{ts}.md"),
-                        tools_doc.clone().into_bytes(),
-                    )
-                    .await
-                    {
-                        Ok(f) => {
-                            uploaded.push(f);
-                            tools_doc_attached = true;
-                        }
-                        Err(e) => {
-                            eprintln!("[zmfd] 上传工具定义文件失败，Schema 改为正文内联: {e}");
-                        }
-                    }
-                } else {
-                    tools_doc_attached = true;
-                }
-            }
+            Ok(f) => uploaded.push(f),
             Err(e) => {
-                eprintln!("[zmfd] 上传上下文文件失败，改用内联模式: {e}");
+                // 仅工具 Schema 退回正文；对话上下文仍必须走附件。
+                tools_doc_attached = false;
+                eprintln!("[zmfd] 上传工具定义文件失败，Schema 随正文携带: {e}");
             }
         }
     }
 
-    let inline_instruction = build_instruction_inline(&tool_instr, &doc);
-    let mut instruction = if uploaded.is_empty() {
-        inline_instruction.clone()
-    } else if tools_doc_attached {
+    let instruction = if tools_doc_attached {
         build_instruction_with_files(&uploaded, &tool_format_rules)
     } else {
-        // 工具定义附件上传失败：Schema 退回正文内联（完整指令段），上下文仍走附件。
+        // 工具定义附件上传失败：Schema 退回正文（完整指令段），上下文仍走附件。
         let mut s = tool_instr.clone();
         s.push_str("\n\n");
         s.push_str(&build_instruction_with_files(&uploaded, ""));
@@ -190,37 +175,32 @@ async fn pipeline_inner(
         &selected_model,
     );
 
-    // 4. 发起对话流。上游对附件的拒绝有两种形态（都自动降级内联重试一次）：
-    //    a) HTTP 400（chat_stream 返回 Err）
-    //    b) HTTP 200 + 裸 JSON 业务错误帧（对象或数组形态，可能不带换行结尾）
-    let mut used_file = !uploaded.is_empty();
-    let mut resp_slot: Option<reqwest::Response> = {
-        let first = upstream::chat_stream(state, &token, body).await;
-        match first {
-            Ok(r) => Some(r),
+    // 4. 发起对话流。附件是唯一上下文通道：瞬时 HTTP 400 只重试附件请求，
+    //    绝不构造无附件的内联请求。
+    let mut resp_slot: Option<reqwest::Response> = None;
+    let mut chat_err: Option<GatewayError> = None;
+    for attempt in 1..=2 {
+        match upstream::chat_stream(state, &token, body.clone()).await {
+            Ok(r) => {
+                resp_slot = Some(r);
+                chat_err = None;
+                break;
+            }
             Err(e) => {
-                if used_file && e.status == 400 {
-                    state.tokens.set_slot_attach(slot, false).await;
+                chat_err = Some(e);
+                if attempt < 2 {
                     eprintln!(
-                        "[zmfd] 上游拒绝消息附件（HTTP 400），槽位改用内联上下文重试: {}",
-                        e.message
+                        "[zmfd] 附件对话请求失败，继续使用附件重试: {}",
+                        chat_err.as_ref().unwrap().message
                     );
-                    used_file = false;
-                    instruction = inline_instruction.clone();
-                    let retry_body = upstream::build_chat_body(
-                        &cfg.upstream,
-                        &instruction,
-                        &[],
-                        &effort,
-                        &selected_model,
-                    );
-                    Some(upstream::chat_stream(state, &token, retry_body).await?)
-                } else {
-                    return Err(e);
+                    tokio::time::sleep(Duration::from_millis(500)).await;
                 }
             }
         }
-    };
+    }
+    if let Some(e) = chat_err {
+        return Err(e);
+    }
 
     let idle = Duration::from_secs(cfg.upstream.stream_idle_timeout_secs);
     let deadline = Instant::now() + Duration::from_secs(cfg.upstream.total_timeout_secs);
@@ -301,39 +281,44 @@ async fn pipeline_inner(
         if let Some(cid) = ev.conversation_id {
             conversation_id = cid;
         }
-        // 上游是「增量 + 快照修正」混合推送。标准协议无法撤回已发 delta，
-        // 因此这里只维护权威全文；全部正文/思考在流收尾后一次性重放，
-        // 以避免模型重写导致的截断和尾部标点错位。
-        full_reasoning = ev.reasoning_full.clone();
-        full_text = ev.text_full.clone();
+        // 实时流式输出：增量帧到达即转发。快照的等长/收缩修正无法在标准
+        // SSE 中撤回，解析器只允许快照向后拼接缺失后缀，不追加旧段。
+        if !ev.reasoning.is_empty() {
+            full_reasoning.push_str(&ev.reasoning);
+            if tx
+                .send(Ok(StreamItem::Reasoning(ev.reasoning.clone())))
+                .await
+                .is_err()
+            {
+                return Err(client_closed());
+            }
+        }
+        if !ev.text.is_empty() {
+            full_text.push_str(&ev.text);
+            for piece in splitter.feed(&ev.text) {
+                match piece {
+                    SplitPiece::Text(t) => {
+                        if !t.is_empty() && tx.send(Ok(StreamItem::Text(t))).await.is_err() {
+                            return Err(client_closed());
+                        }
+                    }
+                    SplitPiece::Tool(c) => {
+                        let call = CanonToolCall {
+                            id: format!("call_{}", &uuid_hex()[..12]),
+                            name: c.name,
+                            arguments: c.arguments_json,
+                        };
+                        calls.push(call.clone());
+                        if tx.send(Ok(StreamItem::ToolCall(call))).await.is_err() {
+                            return Err(client_closed());
+                        }
+                    }
+                }
+            }
+        }
         if let Some((ended, reason)) = upstream::status_reason(&ev.status) {
             if ended {
                 if reason == "error" {
-                    if full_text.is_empty() && calls.is_empty() && used_file {
-                        // 流内业务错误且尚未产出内容：附件被拒，降级内联重试一次。
-                        state.tokens.set_slot_attach(slot, false).await;
-                        eprintln!(
-                            "[zmfd] 流内业务错误拒绝附件（status={}），槽位改用内联上下文重试: {}",
-                            ev.status, ev.error_text
-                        );
-                        used_file = false;
-                        instruction = inline_instruction.clone();
-                        let retry_body = upstream::build_chat_body(
-                            &cfg.upstream,
-                            &instruction,
-                            &[],
-                            &effort,
-                            &selected_model,
-                        );
-                        resp_slot = Some(upstream::chat_stream(state, &token, retry_body).await?);
-                        stream = resp_slot.take().unwrap().bytes_stream();
-                        parser = UpstreamParser::new();
-                        splitter = ToolStreamSplitter::new(canon.known_tool_names());
-                        decoder = SseDecoder::new();
-                        drained.clear();
-                        stream_done = false;
-                        continue 'outer;
-                    }
                     let code = ev.error_code.unwrap_or(0);
                     upstream_error = Some(GatewayError::upstream(format!(
                         "上游返回错误（code={code}）: {}",
@@ -353,11 +338,8 @@ async fn pipeline_inner(
         }
     }
 
-    // 使用收尾后的权威全文重放：先拆分完整工具块，再冲刷可能残留的
-    // 未闭合块开头。此时不会再有上游快照修正，输出内容不重不漏。
-    let mut pieces = splitter.feed(&full_text);
-    pieces.extend(splitter.flush());
-    for piece in pieces {
+    // 实时增量已全部转发；这里只冲刷跨分片工具块残留的缓冲。
+    for piece in splitter.flush() {
         match piece {
             SplitPiece::Text(t) => {
                 if !t.is_empty() {
@@ -453,16 +435,30 @@ fn build_instruction_with_files(
     s
 }
 
-/// 消息正文（内联模式）：工具约定（含 Schema 清单）+ 上下文全文。
-fn build_instruction_inline(tool_instr: &str, doc: &str) -> String {
-    let mut s = String::new();
-    if !tool_instr.is_empty() {
-        s.push_str(tool_instr);
-        s.push_str("\n\n");
+async fn upload_attachment(
+    state: &Arc<AppState>,
+    token: &str,
+    file_name: &str,
+    bytes: Vec<u8>,
+    attempts: u32,
+) -> Result<UploadedFile, GatewayError> {
+    let mut last: Option<GatewayError> = None;
+    for attempt in 1..=attempts.max(1) {
+        match upstream::upload_context_file(state, token, file_name, bytes.clone()).await {
+            Ok(f) => return Ok(f),
+            Err(e) => {
+                last = Some(e);
+                if attempt < attempts.max(1) {
+                    eprintln!(
+                        "[zmfd] 附件上传失败（第 {attempt} 次），继续重试附件: {}",
+                        last.as_ref().unwrap().message
+                    );
+                    tokio::time::sleep(Duration::from_millis(500 * u64::from(attempt))).await;
+                }
+            }
+        }
     }
-    s.push_str("以下是对话上下文全文，请通读后按文末「下一步」要求直接给出回复：\n\n");
-    s.push_str(doc);
-    s
+    Err(last.unwrap_or_else(|| GatewayError::upstream("附件上传失败")))
 }
 
 fn debug_line(line: &str) {
