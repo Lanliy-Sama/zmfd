@@ -301,39 +301,11 @@ async fn pipeline_inner(
         if let Some(cid) = ev.conversation_id {
             conversation_id = cid;
         }
-        if !ev.reasoning.is_empty() {
-            full_reasoning.push_str(&ev.reasoning);
-            if tx
-                .send(Ok(StreamItem::Reasoning(ev.reasoning.clone())))
-                .await
-                .is_err()
-            {
-                return Err(client_closed());
-            }
-        }
-        if !ev.text.is_empty() {
-            full_text.push_str(&ev.text);
-            for piece in splitter.feed(&ev.text) {
-                match piece {
-                    SplitPiece::Text(t) => {
-                        if !t.is_empty() && tx.send(Ok(StreamItem::Text(t))).await.is_err() {
-                            return Err(client_closed());
-                        }
-                    }
-                    SplitPiece::Tool(c) => {
-                        let call = CanonToolCall {
-                            id: format!("call_{}", &uuid_hex()[..12]),
-                            name: c.name,
-                            arguments: c.arguments_json,
-                        };
-                        calls.push(call.clone());
-                        if tx.send(Ok(StreamItem::ToolCall(call))).await.is_err() {
-                            return Err(client_closed());
-                        }
-                    }
-                }
-            }
-        }
+        // 上游是「增量 + 快照修正」混合推送。标准协议无法撤回已发 delta，
+        // 因此这里只维护权威全文；全部正文/思考在流收尾后一次性重放，
+        // 以避免模型重写导致的截断和尾部标点错位。
+        full_reasoning = ev.reasoning_full.clone();
+        full_text = ev.text_full.clone();
         if let Some((ended, reason)) = upstream::status_reason(&ev.status) {
             if ended {
                 if reason == "error" {
@@ -381,8 +353,11 @@ async fn pipeline_inner(
         }
     }
 
-    // 冲刷拆分器缓冲（可能有未闭合的块开头按正文交付）。
-    for piece in splitter.flush() {
+    // 使用收尾后的权威全文重放：先拆分完整工具块，再冲刷可能残留的
+    // 未闭合块开头。此时不会再有上游快照修正，输出内容不重不漏。
+    let mut pieces = splitter.feed(&full_text);
+    pieces.extend(splitter.flush());
+    for piece in pieces {
         match piece {
             SplitPiece::Text(t) => {
                 if !t.is_empty() {

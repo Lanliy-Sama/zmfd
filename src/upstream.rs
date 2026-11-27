@@ -359,10 +359,14 @@ pub struct UpParsed {
     pub conversation_id: Option<String>,
     pub history_id: Option<String>,
     pub status: String,
-    /// 正文增量。
+    /// 正文增量（仅调试/兼容观察；标准协议输出以 text_full 为准）。
     pub text: String,
-    /// 思考链增量。
+    /// 思考链增量（仅调试/兼容观察）。
     pub reasoning: String,
+    /// 本帧处理后的正文权威全文（含模型对已推送内容的修正）。
+    pub text_full: String,
+    /// 本帧处理后的思考链权威全文。
+    pub reasoning_full: String,
     pub error_text: String,
     pub error_code: Option<i64>,
     /// 收到 data: [DONE] 终止标记。
@@ -588,9 +592,10 @@ impl UpstreamParser {
             self.reasoning.insert(id.clone(), merged);
         }
 
-        // 差分出增量（按字符，与官方前端一致）。
-        // 快照收缩（模型重写/纠错使累积内容变短）时对齐已发送计数，
-        // 否则后续增长在追上旧计数之前会被整体吞掉。
+        // 差分出增量（按字符，与官方前端一致），同时维护权威全文。
+        // 快照收缩/等长修正不能只对齐计数：标准流式协议没有“撤回已发送
+        // delta”的能力，管线必须在收尾使用 text_full/reasoning_full 重放，
+        // 否则模型重写会造成截断或尾部标点错位。
         for id in &self.order {
             if let Some(full) = self.text.get(id) {
                 let total = full.chars().count();
@@ -602,6 +607,7 @@ impl UpstreamParser {
                 } else if total < prev {
                     self.sent_text.insert(id.clone(), total);
                 }
+                ev.text_full.push_str(full);
             }
             if let Some(full) = self.reasoning.get(id) {
                 let total = full.chars().count();
@@ -613,6 +619,7 @@ impl UpstreamParser {
                 } else if total < prev {
                     self.sent_reasoning.insert(id.clone(), total);
                 }
+                ev.reasoning_full.push_str(full);
             }
         }
 
@@ -721,5 +728,50 @@ mod tests {
         cfg.upstream.chat_mode = "chat_agent".to_string();
         cfg.normalize();
         assert_eq!(cfg.upstream.chat_mode, "chat");
+    }
+
+    #[test]
+    fn parser_uses_authoritative_snapshot_corrections() {
+        let lines = [
+            json!({
+                "parts": [],
+                "status": "init",
+                "meta_data": {"if_increase_push": false},
+            }).to_string(),
+            json!({
+                "parts": [{
+                    "logic_id": "text",
+                    "content": [{"type": "text", "text": "ABC!"}],
+                    "status": "init",
+                }],
+                "status": "init",
+                "meta_data": {"if_increase_push": true},
+            }).to_string(),
+            json!({
+                "parts": [{
+                    "logic_id": "text",
+                    "content": [{"type": "text", "text": "AB"}],
+                    "status": "finish",
+                }],
+                "status": "init",
+                "meta_data": {"if_increase_push": false},
+            }).to_string(),
+            json!({
+                "parts": [{
+                    "logic_id": "text",
+                    "content": [{"type": "text", "text": "AB。"}],
+                    "status": "finish",
+                }],
+                "status": "finish",
+                "meta_data": {"if_increase_push": false},
+            }).to_string(),
+        ];
+        let mut parser = UpstreamParser::new();
+        let mut last = UpParsed::default();
+        for line in lines {
+            let payload = format!("data: {line}");
+            last = parser.parse_line(&payload).expect("parse upstream frame");
+        }
+        assert_eq!(last.text_full, "AB。");
     }
 }
