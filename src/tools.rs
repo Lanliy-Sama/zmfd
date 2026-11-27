@@ -358,14 +358,18 @@ pub fn loose_json_parse(text: &str) -> Option<Value> {
     serde_json::from_str::<Value>(&fixed).ok()
 }
 
-/// 对无法直接解析的 JSON 做少量修复：去尾逗号、单引号替换、补对象括号。
+/// 对无法直接解析的工具块 JSON 做有限修复：补平衡括号、修复无效转义、
+/// 插入缺失逗号、去尾逗号，最后再交给严格 parser。
 fn repair_json(text: &str) -> Option<String> {
     let s = text.trim();
     if s.is_empty() {
         return None;
     }
-    let chars: Vec<char> = s.chars().collect();
-    let mut no_trailing = String::with_capacity(s.len());
+    let balanced = balance_json_containers(s);
+    let escaped = repair_json_escapes(&balanced);
+    let commas = insert_missing_json_commas(&escaped);
+    let chars: Vec<char> = commas.chars().collect();
+    let mut no_trailing = String::with_capacity(commas.len());
     for i in 0..chars.len() {
         if chars[i] == ',' {
             let mut j = i + 1;
@@ -392,6 +396,151 @@ fn repair_json(text: &str) -> Option<String> {
         format!("{{{t}}}")
     };
     Some(t)
+}
+
+/// 在字符串外补平衡 JSON 容器：丢弃没有开启器的右括号，补齐未关闭的左括号。
+/// 这类 `...}}}` 多余右括号是大文本工具调用实测中出现的真实模型瑕疵。
+fn balance_json_containers(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut stack: Vec<char> = Vec::new();
+    let mut in_string = false;
+    let mut escaped = false;
+    for c in text.chars() {
+        if in_string {
+            out.push(c);
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match c {
+            '"' => {
+                in_string = true;
+                out.push(c);
+            }
+            '{' | '[' => {
+                stack.push(c);
+                out.push(c);
+            }
+            '}' | ']' => {
+                let opener = if c == '}' { '{' } else { '[' };
+                if stack.last() == Some(&opener) {
+                    stack.pop();
+                    out.push(c);
+                }
+                // 不匹配的右括号直接丢弃。
+            }
+            _ => out.push(c),
+        }
+    }
+    // 修复无效转义时需要字符串边界完整；未关闭字符串先补引号。
+    if in_string {
+        out.push('"');
+    }
+    while let Some(opener) = stack.pop() {
+        out.push(if opener == '{' { '}' } else { ']' });
+    }
+    out
+}
+
+/// 把字符串内部的非法 JSON 转义（如 Windows 路径里的 `\U`）修正为有效转义。
+fn repair_json_escapes(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut in_string = false;
+    let mut escaped = false;
+    let chars: Vec<char> = text.chars().collect();
+    for i in 0..chars.len() {
+        let c = chars[i];
+        if in_string {
+            if escaped {
+                out.push(c);
+                escaped = false;
+                continue;
+            }
+            if c == '\\' {
+                let valid = matches!(
+                    chars.get(i + 1),
+                    Some('"') | Some('\\') | Some('/') | Some('b') | Some('f') | Some('n') | Some('r') | Some('t') | Some('u')
+                );
+                if valid {
+                    out.push(c);
+                    escaped = true;
+                } else {
+                    out.push('\\');
+                    out.push('\\');
+                }
+            } else {
+                out.push(c);
+                if c == '"' {
+                    in_string = false;
+                }
+            }
+        } else {
+            out.push(c);
+            if c == '"' {
+                in_string = true;
+            }
+        }
+    }
+    out
+}
+
+/// 在对象/数组成员之间补缺失逗号。只处理字符串边界外的明确相邻关系，
+/// 不改动字符串内部。
+fn insert_missing_json_commas(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 16);
+    let mut stack: Vec<char> = Vec::new();
+    let mut in_string = false;
+    let mut escaped = false;
+    let mut last_meaningful = '\0';
+    for c in text.chars() {
+        if in_string {
+            out.push(c);
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == '"' {
+                in_string = false;
+                last_meaningful = c;
+            }
+            continue;
+        }
+        if c == '"' {
+            // 新字符串开始：如果前一个成员值已结束，对象/数组缺少逗号。
+            if !out.is_empty()
+                && matches!(stack.last(), Some('{') | Some('['))
+                && matches!(
+                    last_meaningful,
+                    '"' | '}' | ']' | '0'..='9' | 'e' | 'l' | 't'
+                )
+            {
+                out.push(',');
+            }
+            in_string = true;
+            out.push(c);
+            continue;
+        }
+        match c {
+            '{' | '[' => {
+                stack.push(c);
+                last_meaningful = c;
+            }
+            '}' | ']' => {
+                stack.pop();
+                last_meaningful = c;
+            }
+            ':' | ',' => last_meaningful = c,
+            c if c.is_whitespace() => {}
+            _ => last_meaningful = c,
+        }
+        out.push(c);
+    }
+    out
 }
 
 #[cfg(test)]
@@ -537,5 +686,22 @@ mod tests {
     fn loose_parse_repairs_trailing_comma() {
         let v = loose_json_parse("{\"a\":1,}");
         assert!(v.is_some());
+    }
+
+    #[test]
+    fn loose_parse_repairs_extra_closing_brace() {
+        let body = r#"{"name":"write_file","arguments":{"path":"C:\\test.txt"}}}"#;
+        let call = parse_tool_block(body, &["write_file".to_string()]).expect("tool call");
+        assert_eq!(call.name, "write_file");
+        assert!(call.arguments_json.contains("C:\\\\test.txt"));
+    }
+
+    #[test]
+    fn loose_parse_repairs_missing_comma_and_raw_windows_path() {
+        let body = r#"{"name":"write_file","arguments":{"path":"C:\Users\me\a.txt" "content":"第一行\n第二行"}}"#;
+        let call = parse_tool_block(body, &["write_file".to_string()]).expect("tool call");
+        assert_eq!(call.name, "write_file");
+        assert!(call.arguments_json.contains("C:\\\\Users\\\\me\\\\a.txt"));
+        assert!(call.arguments_json.contains("第一行"));
     }
 }
