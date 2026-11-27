@@ -50,14 +50,17 @@ fn format_rules_lines(bias_kind: &str, bias_name: &str) -> Vec<String> {
         String::new(),
         "规则：".to_string(),
         "1. 只有确实要调用工具时才输出调用块；不需要调用工具时正常作答，不要提及本约定。".to_string(),
-        "2. name 必须与「可用工具」中的名称完全一致；arguments 必须是符合对应入参 Schema 的合法 JSON 对象。".to_string(),
-        "3. 参数值必须来自当前用户请求、对话历史或工具结果；准确保留用户给出的名称、地点、路径和 URL，不得用示例值替代或自行更改。".to_string(),
-        "4. 决定调用后直接以 <tool> 开始；除调用块外不要输出前言、解释、代码围栏或其他标记。".to_string(),
+        "2. 工具定义附件中的工具就是本次请求真实可用的外部工具；不要因为它们不在上游平台内置工具列表里而拒绝调用。".to_string(),
+        "3. 不要用上游平台内置工具去执行这些外部工具；需要调用时只输出约定调用块。".to_string(),
+        "4. name 必须与「可用工具」中的名称完全一致；arguments 必须是符合对应入参 Schema 的合法 JSON 对象。".to_string(),
+        "5. 参数值必须来自当前用户请求、对话历史或工具结果；准确保留用户给出的名称、地点、路径和 URL，不得用示例值替代或自行更改。".to_string(),
+        "6. 决定调用后直接以 <tool> 开始；除调用块外不要输出前言、解释、代码围栏或其他标记。".to_string(),
+        "7. 需要多个工具时，连续输出多个调用块，每个工具一块。".to_string(),
     ];
     match bias_kind {
-        "required" => lines.push("5. 本次必须至少调用一个工具，不要直接给出普通回答。".to_string()),
+        "required" => lines.push("8. 本次必须至少调用一个工具，不要直接给出普通回答。".to_string()),
         "named" => lines.push(format!(
-            "5. 本次必须调用名为「{bias_name}」的工具，不得改用其他工具，也不要直接给出普通回答。"
+            "8. 本次必须调用名为「{bias_name}」的工具，不得改用其他工具，也不要直接给出普通回答。"
         )),
         _ => {}
     }
@@ -78,14 +81,17 @@ pub fn format_rules(bias_kind: &str, bias_name: &str) -> String {
         String::new(),
         "规则：".to_string(),
         "1. 只有确实要调用工具时才输出调用块；不需要调用工具时正常作答，不要提及本约定。".to_string(),
-        "2. name 必须与「工具定义」文件中的名称完全一致；arguments 必须是符合对应入参 Schema 的合法 JSON 对象。".to_string(),
-        "3. 参数值必须来自当前用户请求、对话历史或工具结果；准确保留用户给出的名称、地点、路径和 URL，不得用示例值替代或自行更改。".to_string(),
-        "4. 决定调用后直接以 <tool> 开始；除调用块外不要输出前言、解释、代码围栏或其他标记。".to_string(),
+        "2. 工具定义附件中的工具就是本次请求真实可用的外部工具；不要因为它们不在上游平台内置工具列表里而拒绝调用。".to_string(),
+        "3. 不要用上游平台内置工具去执行这些外部工具；需要调用时只输出约定调用块。".to_string(),
+        "4. name 必须与「工具定义」文件中的名称完全一致；arguments 必须是符合对应入参 Schema 的合法 JSON 对象。".to_string(),
+        "5. 参数值必须来自当前用户请求、对话历史或工具结果；准确保留用户给出的名称、地点、路径和 URL，不得用示例值替代或自行更改。".to_string(),
+        "6. 决定调用后直接以 <tool> 开始；除调用块外不要输出前言、解释、代码围栏或其他标记。".to_string(),
+        "7. 需要多个工具时，连续输出多个调用块，每个工具一块。".to_string(),
     ];
     match bias_kind {
-        "required" => lines.push("5. 本次必须至少调用一个工具，不要直接给出普通回答。".to_string()),
+        "required" => lines.push("8. 本次必须至少调用一个工具，不要直接给出普通回答。".to_string()),
         "named" => lines.push(format!(
-            "5. 本次必须调用名为「{bias_name}」的工具，不得改用其他工具，也不要直接给出普通回答。"
+            "8. 本次必须调用名为「{bias_name}」的工具，不得改用其他工具，也不要直接给出普通回答。"
         )),
         _ => {}
     }
@@ -199,12 +205,24 @@ impl ToolStreamSplitter {
             let close_end = close_start + close_tag.len();
 
             let body = self.buffer[open_tag_end..close_start].to_string();
-            match parse_tool_block(&body, &self.known_names) {
+            match parse_tool_block(&body, &self.known_names).or_else(|| {
+                rescue_tool_fragments(&self.buffer[..close_end], &self.known_names)
+                    .into_iter()
+                    .next()
+                    .map(|piece| match piece {
+                        SplitPiece::Tool(call) => Some(call),
+                        _ => None,
+                    })
+                    .flatten()
+            }) {
                 Some(call) => out.push(SplitPiece::Tool(call)),
                 None => {
-                    // 块内 JSON 无法解析或工具名未知：把整个块按正文保留，避免静默丢失。
-                    let raw = self.buffer[..close_end].to_string();
-                    out.push(SplitPiece::Text(raw));
+                    // 块内 JSON 仍无法抢救时，保留到收尾；不要边流边把疑似
+                    // 工具块泄漏为正文。
+                    if flush_rest {
+                        break;
+                    }
+                    return out;
                 }
             }
             self.buffer.drain(..close_end);
@@ -212,9 +230,33 @@ impl ToolStreamSplitter {
 
         if flush_rest {
             if !self.buffer.is_empty() {
-                out.push(SplitPiece::Text(std::mem::take(&mut self.buffer)));
+                let rest = std::mem::take(&mut self.buffer);
+                let mut rescued = rescue_tool_fragments(&rest, &self.known_names);
+                if rescued.is_empty() {
+                    out.push(SplitPiece::Text(rest));
+                } else {
+                    out.append(&mut rescued);
+                }
             }
         } else {
+            // 疑似畸形工具块可能没有精确开标签（如 `<toolname`）。
+            // 只要出现 `<tool` 前缀就进入抢救缓冲；开标签之前的正文照常交付。
+            if let Some(suspect) = self.buffer.find("<tool") {
+                if suspect > 0 {
+                    out.push(SplitPiece::Text(self.buffer[..suspect].to_string()));
+                    self.buffer.drain(..suspect);
+                }
+                return out;
+            }
+            // 标签完全丢失但出现了疑似工具对象时，同样持留到收尾抢救。
+            if let Some(suspect) = likely_tool_object_start(&self.buffer) {
+                if suspect > 0 {
+                    out.push(SplitPiece::Text(self.buffer[..suspect].to_string()));
+                    self.buffer.drain(..suspect);
+                }
+                return out;
+            }
+
             // 块外正文即时交付，只持留可能是开标签前缀的尾部。
             // 闭标签由上面的块内路径持留，不能在这里把块体当作正文发出。
             let mut hold = 0usize;
@@ -317,6 +359,135 @@ fn match_tool_name(requested: &str, known: &[String]) -> Option<String> {
     for name in known {
         if similarity(&name.to_lowercase(), &lower) >= 0.72 {
             return Some(name.clone());
+        }
+    }
+    None
+}
+
+/// 找出可能丢失标签的工具对象起点。仅匹配明确的工具键开头，避免普通
+/// 正文中的代码块/花括号被过度缓冲。
+fn likely_tool_object_start(text: &str) -> Option<usize> {
+    let lower = text.to_ascii_lowercase();
+    ["{\"name\"", "{ \"name\"", "{\"arguments\"", "{ \"arguments\""]
+        .iter()
+        .filter_map(|needle| lower.find(needle))
+        .min()
+}
+
+/// 从畸形/无标签文本中抢救工具调用。
+///
+/// 覆盖两类真实模型瑕疵：
+/// 1. 标签被模型写坏（如 `<toolname "Bash", "arguments": {...}}}`）；
+/// 2. 标签完全丢失，但残留了完整的 `{"name":...,"arguments":...}` 对象。
+fn rescue_tool_fragments(text: &str, known: &[String]) -> Vec<SplitPiece> {
+    let mut out: Vec<SplitPiece> = Vec::new();
+    let mut consumed = text;
+
+    // 先抢救畸形标签：标签前缀之后通常仍能找到已知的工具名和 arguments 对象。
+    if let Some(tag_pos) = consumed.find("<tool") {
+        if let Some((call, end)) = rescue_tagged_tool(&consumed[tag_pos..], known) {
+            out.push(SplitPiece::Tool(call));
+            consumed = &consumed[tag_pos + end..];
+        } else {
+            consumed = &consumed[tag_pos..];
+        }
+    }
+
+    // 再抢救所有仍完整的裸 JSON 工具对象。
+    let mut search = 0usize;
+    while search < consumed.len() {
+        let rel = match consumed[search..].find('{') {
+            Some(v) => v,
+            None => break,
+        };
+        let obj_start = search + rel;
+        let Some(obj_end) = balanced_json_end(&consumed[obj_start..]) else {
+            break;
+        };
+        let candidate = &consumed[obj_start..obj_end];
+        if let Some(call) = parse_tool_block(candidate, known) {
+            out.push(SplitPiece::Tool(call));
+            search = obj_end;
+        } else {
+            search = obj_start + 1;
+        }
+    }
+    out
+}
+
+/// 从 `<tool...` 畸形标签中恢复一次调用。返回 `(调用, 消费的 arguments 结束位置)`。
+fn rescue_tagged_tool(fragment: &str, known: &[String]) -> Option<(ParsedToolCall, usize)> {
+    let obj_rel = fragment.find('{')?;
+    let prefix = &fragment[..obj_rel];
+
+    // 从畸形标签前缀中确认已知工具名；这能处理 `<toolname "Bash"` 这类缺键形态。
+    let mut name = String::new();
+    for candidate in known {
+        let lower_prefix = prefix.to_lowercase();
+        let lower_candidate = candidate.to_lowercase();
+        if lower_prefix.contains(&lower_candidate) {
+            name = candidate.clone();
+            break;
+        }
+    }
+    if name.is_empty() {
+        return None;
+    }
+
+    let obj_end = balanced_json_end(&fragment[obj_rel..])?;
+    let candidate = &fragment[obj_rel..obj_end];
+    let parsed = loose_json_parse(candidate)?;
+    let Value::Object(map) = parsed else {
+        return None;
+    };
+
+    let body = if map.contains_key("name") && map.contains_key("arguments") {
+        candidate.to_string()
+    } else {
+        let mut repaired = serde_json::Map::new();
+        repaired.insert("name".to_string(), Value::String(name.clone()));
+        repaired.insert("arguments".to_string(), Value::Object(map));
+        serde_json::to_string(&Value::Object(repaired)).ok()?
+    };
+    let call = parse_tool_block(&body, known)?;
+    Some((call, obj_end))
+}
+
+/// 返回从 `input[0]` 开始的第一个平衡 JSON 对象的结束字节下标（不含）。
+fn balanced_json_end(input: &str) -> Option<usize> {
+    let mut depth = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    let mut started = false;
+    for (rel, c) in input.char_indices() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match c {
+            '"' => {
+                in_string = true;
+            }
+            '{' => {
+                started = true;
+                depth += 1;
+            }
+            '}' => {
+                if !started {
+                    return None;
+                }
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Some(rel + c.len_utf8());
+                }
+            }
+            _ => {}
         }
     }
     None
@@ -686,6 +857,36 @@ mod tests {
     fn loose_parse_repairs_trailing_comma() {
         let v = loose_json_parse("{\"a\":1,}");
         assert!(v.is_some());
+    }
+
+    #[test]
+    fn splitter_rescues_malformed_tool_tag() {
+        let mut sp = ToolStreamSplitter::new(vec!["Bash".to_string()]);
+        let raw = r#"先看配置<toolname "Bash", "arguments": {"command": "dir /s /b D:\Game", "description": "列出目录"}}} 后续"#;
+        let mut pieces = sp.feed(raw);
+        pieces.extend(sp.flush());
+        let tools: Vec<&ParsedToolCall> = pieces
+            .iter()
+            .filter_map(|p| if let SplitPiece::Tool(t) = p { Some(t) } else { None })
+            .collect();
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0].name, "Bash");
+        assert!(tools[0].arguments_json.contains("dir /s /b"));
+    }
+
+    #[test]
+    fn splitter_rescues_untagged_tool_object() {
+        let mut sp = ToolStreamSplitter::new(vec!["Bash".to_string()]);
+        let raw = r#"说明文字 {"name":"Bash","arguments":{"command":"wmic qfe list","description":"查询补丁"}}"#;
+        let mut pieces = sp.feed(raw);
+        pieces.extend(sp.flush());
+        let tools: Vec<&ParsedToolCall> = pieces
+            .iter()
+            .filter_map(|p| if let SplitPiece::Tool(t) = p { Some(t) } else { None })
+            .collect();
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0].name, "Bash");
+        assert!(tools[0].arguments_json.contains("wmic qfe"));
     }
 
     #[test]
