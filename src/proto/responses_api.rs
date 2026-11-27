@@ -233,15 +233,42 @@ pub async fn handle(state: Arc<AppState>, body_bytes: Bytes) -> Response {
         Ok(v) => v,
         Err(e) => return json_error(&GatewayError::bad_request(format!("请求体不是合法 JSON: {e}"))),
     };
-    let canon = match parse(&body, &cfg) {
+    let previous_id = body
+        .get("previous_response_id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string());
+    let should_store = body.get("store").and_then(Value::as_bool).unwrap_or(true);
+    let mut canon = match parse(&body, &cfg) {
         Ok(c) => c,
         Err(e) => return json_error(&e),
     };
+    if let Some(previous) = previous_id {
+        match state.get_response_history(&previous).await {
+            Some(mut history) => {
+                history.append(&mut canon.messages);
+                canon.messages = history;
+            }
+            None => {
+                return json_error(&GatewayError::bad_request(format!(
+                    "previous_response_id 不存在或已过期: {previous}。历史仅保存在本网关内存中，重启后请发送完整 input。"
+                )));
+            }
+        }
+    }
     let prompt_est = estimate_prompt_tokens(&canon);
+    let history_messages = canon.messages.clone();
 
     if canon.stream {
         let (out_tx, out_rx) = mpsc::channel::<Result<ByteBuf, io::Error>>(64);
-        tokio::spawn(stream_task(state, canon, out_tx, prompt_est));
+        tokio::spawn(stream_task(
+            state,
+            canon,
+            out_tx,
+            prompt_est,
+            history_messages,
+            should_store,
+        ));
         let body = axum::body::Body::from_stream(ReceiverStream::new(out_rx));
         (
             StatusCode::OK,
@@ -254,10 +281,18 @@ pub async fn handle(state: Arc<AppState>, body_bytes: Bytes) -> Response {
             .into_response()
     } else {
         let model = canon.model.clone();
-        match pipeline::collect_pipeline(state, canon).await {
+        let response_id = format!("resp_{}", uuid_hex());
+        match pipeline::collect_pipeline(state.clone(), canon).await {
             Ok(collected) => {
                 let usage_in = if prompt_est > 0 { prompt_est } else { collected.usage_in };
-                Json(build_response(&collected, usage_in, &model)).into_response()
+                if should_store {
+                    let mut history = history_messages;
+                    if let Some(assistant) = assistant_from_collected(&collected) {
+                        history.push(assistant);
+                    }
+                    state.save_response_history(response_id.clone(), history).await;
+                }
+                Json(build_response(&collected, usage_in, &model, &response_id)).into_response()
             }
             Err(e) => json_error(&e),
         }
@@ -311,9 +346,22 @@ fn function_call_item(id: &str, call_id: &str, name: &str, arguments: &str) -> V
     })
 }
 
-fn build_response(collected: &pipeline::Collected, usage_in: u32, model: &str) -> Value {
-    let id = format!("resp_{}", uuid_hex());
-    let mut resp = base_response(&id, model, "completed");
+fn assistant_from_collected(collected: &pipeline::Collected) -> Option<CanonMessage> {
+    if collected.text.is_empty() && collected.calls.is_empty() {
+        return None;
+    }
+    let mut message = CanonMessage::simple(Role::Assistant, collected.text.clone());
+    message.tool_calls = collected.calls.clone();
+    Some(message)
+}
+
+fn build_response(
+    collected: &pipeline::Collected,
+    usage_in: u32,
+    model: &str,
+    response_id: &str,
+) -> Value {
+    let mut resp = base_response(response_id, model, "completed");
     let mut output: Vec<Value> = Vec::new();
     if !collected.reasoning.is_empty() {
         output.push(reasoning_item(&format!("rs_{}", uuid_hex()), &collected.reasoning, true));
@@ -357,12 +405,16 @@ async fn stream_task(
     canon: CanonRequest,
     out: mpsc::Sender<Result<ByteBuf, io::Error>>,
     prompt_est: u32,
+    history_messages: Vec<CanonMessage>,
+    should_store: bool,
 ) {
     let model = canon.model.clone();
     let resp_id = format!("resp_{}", uuid_hex());
 
     let (ptx, mut prx) = mpsc::channel::<Result<StreamItem, GatewayError>>(64);
-    tokio::spawn(pipeline::run_pipeline(state, canon, ptx));
+    tokio::spawn(pipeline::run_pipeline(state.clone(), canon.clone(), ptx));
+    let mut assistant_text = String::new();
+    let mut assistant_calls: Vec<CanonToolCall> = Vec::new();
 
     let mut resp = base_response(&resp_id, &model, "in_progress");
     let _ = send_event(&out, "response.created", &json!({"type": "response.created", "response": resp.clone()})).await;
@@ -498,12 +550,14 @@ async fn stream_task(
                     open = Open::Message;
                 }
                 message_buf.push_str(&t);
+                assistant_text.push_str(&t);
                 if !send_event(&out, "response.output_text.delta",
                     &json!({"type": "response.output_text.delta", "item_id": message_id, "output_index": output_index, "content_index": 0, "delta": t})).await {
                     break;
                 }
             }
             Ok(StreamItem::ToolCall(c)) => {
+                assistant_calls.push(c.clone());
                 if !close_open(&out, &mut output_items, &mut output_index, &mut reasoning_id, &mut reasoning_buf, &mut message_id, &mut message_buf, &mut open).await {
                     break;
                 }
@@ -537,6 +591,15 @@ async fn stream_task(
                 });
                 let _ = send_event(&out, "response.completed",
                     &json!({"type": "response.completed", "response": resp})).await;
+                if should_store {
+                    let mut history = history_messages;
+                    if !assistant_text.is_empty() || !assistant_calls.is_empty() {
+                        let mut assistant = CanonMessage::simple(Role::Assistant, assistant_text);
+                        assistant.tool_calls = assistant_calls;
+                        history.push(assistant);
+                    }
+                    state.save_response_history(resp_id, history).await;
+                }
                 finished = true;
                 break;
             }

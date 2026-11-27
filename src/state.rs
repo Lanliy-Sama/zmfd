@@ -2,10 +2,12 @@
 
 use crate::config::Config;
 use crate::error::GatewayError;
+use crate::proto::CanonMessage;
 use crate::tokens::TokenManager;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore};
 
 pub struct AppState {
     /// 运行时配置（面板可热改）。锁内不做任何 await。
@@ -18,6 +20,9 @@ pub struct AppState {
     pub http: RwLock<reqwest::Client>,
     /// 上游令牌管理。
     pub tokens: TokenManager,
+    /// Responses API 的 previous_response_id 历史（有界内存，重启后清空）。
+    response_history: Mutex<HashMap<String, Vec<CanonMessage>>>,
+    response_history_order: Mutex<VecDeque<String>>,
     pub started_at: u64,
 }
 
@@ -31,6 +36,8 @@ impl AppState {
             semaphore: RwLock::new(Arc::new(Semaphore::new(concurrency))),
             http: RwLock::new(http),
             tokens: TokenManager::new(),
+            response_history: Mutex::new(HashMap::new()),
+            response_history_order: Mutex::new(VecDeque::new()),
             started_at: crate::util::now_secs(),
         }
     }
@@ -51,6 +58,28 @@ impl AppState {
         sem.acquire_owned()
             .await
             .map_err(|_| GatewayError::upstream("并发闸门已关闭"))
+    }
+
+    /// 读取 Responses 续跑历史。返回的 Vec 已包含此前输入与助手输出。
+    pub async fn get_response_history(&self, id: &str) -> Option<Vec<CanonMessage>> {
+        self.response_history.lock().await.get(id).cloned()
+    }
+
+    /// 保存 Responses 续跑历史，最多保留最近 128 个 response。
+    pub async fn save_response_history(&self, id: String, messages: Vec<CanonMessage>) {
+        const HISTORY_CAP: usize = 128;
+        let mut history = self.response_history.lock().await;
+        let mut order = self.response_history_order.lock().await;
+        if history.contains_key(&id) {
+            order.retain(|existing| existing != &id);
+        }
+        history.insert(id.clone(), messages);
+        order.push_back(id);
+        while order.len() > HISTORY_CAP {
+            if let Some(expired) = order.pop_front() {
+                history.remove(&expired);
+            }
+        }
     }
 
     /// 保存配置并让可热更的组件生效（并发闸门 / HTTP 客户端 / 账号池）。
