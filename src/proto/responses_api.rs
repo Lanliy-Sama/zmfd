@@ -598,7 +598,7 @@ async fn stream_task(
                         assistant.tool_calls = assistant_calls;
                         history.push(assistant);
                     }
-                    state.save_response_history(resp_id, history).await;
+                    state.save_response_history(resp_id.clone(), history).await;
                 }
                 finished = true;
                 break;
