@@ -101,7 +101,11 @@ async fn pipeline_inner(
     let tool_format_rules = if canon.tools.is_empty() {
         String::new()
     } else {
-        crate::tools::format_rules(&canon.tool_choice_kind, &canon.tool_choice_name)
+        crate::tools::format_rules(
+            &canon.tools,
+            &canon.tool_choice_kind,
+            &canon.tool_choice_name,
+        )
     };
     let tools_doc = if canon.tools.is_empty() {
         String::new()

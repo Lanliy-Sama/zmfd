@@ -25,7 +25,7 @@ pub fn instructions(tools: &[ToolDef], bias_kind: &str, bias_name: &str) -> Stri
     if tools.is_empty() {
         return String::new();
     }
-    let mut lines: Vec<String> = format_rules_lines(bias_kind, bias_name);
+    let mut lines: Vec<String> = format_rules_lines(bias_kind, bias_name, tools);
     lines.push(String::new());
     lines.push("可用工具：".to_string());
     for tool in tools {
@@ -40,13 +40,24 @@ pub fn instructions(tools: &[ToolDef], bias_kind: &str, bias_name: &str) -> Stri
     lines.join("\n")
 }
 
-/// 内联模式的格式约定行（Schema 随文本携带，不指代外部文件）。
-fn format_rules_lines(bias_kind: &str, bias_name: &str) -> Vec<String> {
+/// 工具格式约定行。正文显式携带工具名，完整 Schema 仍由附件承载。
+fn format_rules_lines(bias_kind: &str, bias_name: &str, tools: &[ToolDef]) -> Vec<String> {
+    let names = if tools.is_empty() {
+        String::new()
+    } else {
+        tools
+            .iter()
+            .map(|t| t.name.as_str())
+            .collect::<Vec<_>>()
+            .join("、")
+    };
     let mut lines: Vec<String> = vec![
         "[TOOL USE INSTRUCTIONS]".to_string(),
         "需要调用工具时，直接输出一个或多个如下格式的调用块，每个工具一块：".to_string(),
         String::new(),
         format!("{TOOL_BLOCK_OPEN}{{\"name\": \"<工具名>\", \"arguments\": {{ ... }}}}{TOOL_BLOCK_CLOSE}"),
+        String::new(),
+        format!("本次真实可用工具名：{names}。"),
         String::new(),
         "规则：".to_string(),
         "1. 只有确实要调用工具时才输出调用块；不需要调用工具时正常作答，不要提及本约定。".to_string(),
@@ -67,17 +78,24 @@ fn format_rules_lines(bias_kind: &str, bias_name: &str) -> Vec<String> {
     lines
 }
 
-/// 工具调用格式约定（仅格式，不含工具清单）。附件模式下 Schema 单独作为附件 2 上传，
-/// 正文只携带格式约定与文件阅读引导。
-pub fn format_rules(bias_kind: &str, bias_name: &str) -> String {
-    if bias_kind == "none" {
+/// 工具调用格式约定（含工具名清单）。附件模式下完整 Schema 单独作为附件 2 上传，
+/// 正文只携带格式约定、工具名与文件阅读引导。
+pub fn format_rules(tools: &[ToolDef], bias_kind: &str, bias_name: &str) -> String {
+    if bias_kind == "none" || tools.is_empty() {
         return String::new();
     }
+    let names = tools
+        .iter()
+        .map(|t| t.name.as_str())
+        .collect::<Vec<_>>()
+        .join("、");
     let mut lines: Vec<String> = vec![
         "[TOOL USE INSTRUCTIONS]".to_string(),
         "需要调用工具时，直接输出一个或多个如下格式的调用块，每个工具一块：".to_string(),
         String::new(),
         format!("{TOOL_BLOCK_OPEN}{{\"name\": \"<工具名>\", \"arguments\": {{ ... }}}}{TOOL_BLOCK_CLOSE}"),
+        String::new(),
+        format!("本次真实可用工具名：{names}。"),
         String::new(),
         "规则：".to_string(),
         "1. 只有确实要调用工具时才输出调用块；不需要调用工具时正常作答，不要提及本约定。".to_string(),
