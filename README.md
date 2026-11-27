@@ -13,7 +13,7 @@
 
 1. 每次网关调用都会**新建一次上游对话**（`conversation_id` 留空，由上游自动建会话）；
 2. 客户端传入的完整多轮上下文（含工具调用与工具结果）序列化为 Markdown，**以附件形式上传**（`POST /chatglm/productivity-api/file/chat_upload`）。有工具时上传**两个附件**：附件 1 = 对话上下文（先读），附件 2 = 可用工具定义（后读）；消息正文只携带引导提示词（说明两个文件的内容、阅读顺序与工具调用回复格式）。上游拒绝附件或上传失败时自动改用内联文本（按槽位记忆能力，不重复尝试）；
-3. 上游是 agentmore 的 `agent-api/chat/stream`（`chat_mode=chat_agent`，无沙箱，不需要上游 Read 工具读取附件）；
+3. 上游是普通对话分支：`POST /chatglm/backend-api/assistant/stream`。思考强度映射为正文 `chat_mode`（low/fast → 空串，high → `thinking`，max → `deep_thinking`），`reasoning_effort` 固定 `max`。网关**不使用** `chat_agent` / `engine_agent` 这类消耗积分的任务链路；
 4. 收到回复后本次会话即结束（可选自动删除上游会话），**下一次调用又是全新会话**；
 5. 上游并发由信号量限制，**最高 3**（面板可调 1~3），超限排队而非报错。
 
@@ -55,6 +55,7 @@ agentmore2api.exe --host 127.0.0.1 --port 8795 --config config.json
 > - **内容帧语义实测**：`agent-api/chat/stream` 的内容帧 `meta_data` 为空 `{}`，帧内容是「增量 + 累积快照」混合推送（如 "测试"→"成功"→"测试成功"→"测试成功"）。网关用启发式解析：新帧以已累积内容为前缀且不短于它 → 快照替换（差分增量）；否则 → 追加。避免旧实现的文本翻倍问题。
 > - 真实账号端到端验证通过：刷新令牌 → 流式对话（思考链增量帧与网关解析器逐字段吻合），glm-5.3 与 glm-5.3-flash 均正常。
 > - **v1.0.9 全量逐行审查修复（2026-11-13）**：① 流结束时衔接 decoder 残余行——上游错误体常不带换行结尾，此前整体丢失，是「上游连接结束但未收到完成标记」的根因；② 工具定义附件上传失败时 Schema 退回正文内联（此前只带格式约定不带 Schema）；③ 字符串形态数字 status 同样提取错误消息；④ 快照收缩对齐已发送计数，防快照变短后后续文本被吞；⑤ 流拆分器持留 `</tool_call>` 分片前缀，防工具块被分片截断时泄漏为正文；⑥ Anthropic 流式内容块 index 唯一化（thinking/text/tool_use 不再复用索引互相覆盖）；⑦ Responses 允许无 user 消息的工具续跑请求；⑧ 面板配置先落盘再改内存。
+> - **v1.0.10 修正（2026-11-28）**：此前请求误用了 `agent-api/chat/stream + chat_mode=chat_agent` 任务链路，已按官方前端改为普通对话 `backend-api/assistant/stream`，旧 `chat_agent` 配置自动迁移为 `chat`。同时修复流式工具块跨分片泄漏、普通正文延迟输出，并强化工具调用提示词（参数必须保留用户原始值、指定工具必须调用、调用时只输出调用块）。
 
 X-Sign 签名密钥是官方网页端 JS 中的公开协议指纹常量，已内置默认值，可在面板覆盖。
 
@@ -92,7 +93,7 @@ X-Sign 签名密钥是官方网页端 JS 中的公开协议指纹常量，已内
 - `agentmore2api-linux-x64.tar.gz`
 - `agentmore2api-windows-x64.zip`
 
-**构建后端：nightly + Cranelift**（`rustc-codegen-cranelift-preview` 组件 + `-Zcodegen-backend=cranelift`），`opt-level = 3` 对应 Cranelift 的 `OptLevel::Speed` 档。Cranelift 编译速度显著快于 LLVM，代价是运行时代码性能略低——对本网关这类 I/O 密集负载（TLS 加解密发生在原生加密库内）实际影响可忽略。注意 LTO 是 LLVM 专属优化，Cranelift 下必须保持关闭。
+**构建后端：Rust Nightly 并行前端 + Cranelift**（`rustc-codegen-cranelift-preview` 组件 + `--jobs-frontend=0 -Zcodegen-backend=cranelift`），`--jobs-frontend=0` 按可用核心数自动选择并行度，`opt-level = "s"` 对应 Cranelift 的 `OptLevel::SpeedAndSize` 档，兼顾运行速度与产物体积。注意 LTO 是 LLVM 专属优化，Cranelift 下必须保持关闭。Actions 会先运行 `cargo test`，再构建 release。
 
 提交信息带 `[release]` 标记或推送 `v*` 标签时会自动创建 GitHub Release，附件可直接公开下载（Actions 页面的 artifact 需要 GitHub 登录才能下载，Release 附件不需要）。
 

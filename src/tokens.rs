@@ -6,7 +6,7 @@
 //! { access_token, refresh_token }  ← refresh_token 会轮换，必须写回
 //!   │  Authorization: Bearer <access_token>
 //!   ▼
-//! /chatglm/agent-api/chat/stream
+//! /chatglm/backend-api/assistant/stream
 
 use crate::error::GatewayError;
 use crate::state::AppState;

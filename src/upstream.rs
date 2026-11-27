@@ -1,10 +1,10 @@
-//! 与 agentmore.chatglm.cn 的实际网络交互：签名头、文件上传、对话流、会话清理、SSE 解析。
+//! 与 agentmore.chatglm.cn 的实际网络交互：签名头、文件上传、普通对话流、会话清理、SSE 解析。
 //!
 //! 端点（均相对上游基址，官方前端同源调用）：
 //!   POST /chatglm/user-api/guest/access                    游客令牌
 //!   POST /chatglm/user-api/user/refresh                    刷新访问令牌
 //!   POST /chatglm/productivity-api/file/chat_upload        聊天附件上传（multipart）
-//!   POST /chatglm/agent-api/chat/stream                    对话模式流式端点
+//!   POST /chatglm/backend-api/assistant/stream             普通对话流式端点
 //!   DELETE /chatglm/agent-api/conversation/delete          会话删除（best-effort）
 
 use crate::config::UpstreamConfig;
@@ -199,7 +199,18 @@ pub async fn upload_context_file(
     })
 }
 
-/// 构造对话模式流式请求体（与官方 ChatList 的 Che 函数构造一致的字段集）。
+/// 普通对话的思考档位映射：effort -> (meta_data.chat_mode, meta_data.reasoning_effort)。
+/// 官方普通聊天分支的 reasoning_effort 固定为 max；low/high/max 通过正文
+/// chat_mode 的空串 / thinking / deep_thinking 表达。
+fn normal_chat_meta(effort: &str) -> (&'static str, &'static str) {
+    match effort {
+        "low" => ("", "max"),
+        "max" => ("deep_thinking", "max"),
+        _ => ("thinking", "max"),
+    }
+}
+
+/// 构造普通对话流式请求体（与官方 ChatList 的 Che 函数构造一致的字段集）。
 /// files 为按阅读顺序排列的附件（多文件合入同一个 file 块数组，order 递增）。
 pub fn build_chat_body(
     cfg: &UpstreamConfig,
@@ -232,6 +243,7 @@ pub fn build_chat_body(
             .collect();
         content.push(json!({"type": "file", "file": items}));
     }
+    let (meta_chat_mode, meta_effort) = normal_chat_meta(effort);
     json!({
         "assistant_id": cfg.assistant_id,
         "conversation_id": "",
@@ -241,8 +253,8 @@ pub fn build_chat_body(
             "is_test": false,
             "input_question_type": "xxxx",
             "channel": "",
-            "chat_mode": cfg.chat_mode,
-            "reasoning_effort": effort,
+            "chat_mode": meta_chat_mode,
+            "reasoning_effort": meta_effort,
             "selected_model": selected_model,
             "is_networking": cfg.is_networking,
             "platform": "pc",
@@ -261,7 +273,9 @@ pub async fn chat_stream(
 ) -> Result<reqwest::Response, GatewayError> {
     let cfg = state.config();
     let base = cfg.upstream.base_url.clone();
-    let url = format!("{base}/chatglm/agent-api/chat/stream");
+    // 普通对话固定使用官方 backend 端点；agent/engine 任务链路会消耗积分，
+    // 本网关不允许下发到那些端点。
+    let url = format!("{base}/chatglm/backend-api/assistant/stream");
     let headers = headers_for(state, true, true, Some(token));
 
     let client = state.http();
@@ -679,5 +693,33 @@ pub fn status_reason(status: &str) -> Option<(bool, &'static str)> {
             }
             None
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normal_chat_body_maps_effort_to_official_fields() {
+        let cfg = UpstreamConfig::with_defaults();
+        let body = build_chat_body(&cfg, "任务", &[], "low", "glm-5.3-flash");
+        let meta = body.get("meta_data").expect("meta_data");
+        assert_eq!(meta.get("chat_mode").and_then(Value::as_str), Some(""));
+        assert_eq!(meta.get("reasoning_effort").and_then(Value::as_str), Some("max"));
+        assert_eq!(meta.get("selected_model").and_then(Value::as_str), Some("glm-5.3-flash"));
+
+        let body = build_chat_body(&cfg, "任务", &[], "max", "glm-5.3");
+        let meta = body.get("meta_data").expect("meta_data");
+        assert_eq!(meta.get("chat_mode").and_then(Value::as_str), Some("deep_thinking"));
+        assert_eq!(meta.get("reasoning_effort").and_then(Value::as_str), Some("max"));
+    }
+
+    #[test]
+    fn config_normalize_forces_normal_chat() {
+        let mut cfg = crate::config::Config::default();
+        cfg.upstream.chat_mode = "chat_agent".to_string();
+        cfg.normalize();
+        assert_eq!(cfg.upstream.chat_mode, "chat");
     }
 }

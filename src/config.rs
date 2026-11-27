@@ -20,7 +20,7 @@ pub struct UpstreamConfig {
     pub sign_secret: String,
     /// 对话模式使用的 assistant_id（网页 URL /chat/<agent_id>/<conversation_id> 里的 agent_id）。
     pub assistant_id: String,
-    /// 流式端点的 chat_mode，官方对话模式为 chat_agent。
+    /// 普通对话路由标记，固定为 chat（兼容读取旧 chat_agent 配置并自动迁移）。
     pub chat_mode: String,
     /// 默认思考强度：low | high | max（客户端未指定时使用）
     pub default_effort: String,
@@ -50,7 +50,7 @@ impl UpstreamConfig {
             base_url: DEFAULT_BASE_URL.to_string(),
             sign_secret: DEFAULT_SIGN_SECRET.to_string(),
             assistant_id: DEFAULT_ASSISTANT_ID.to_string(),
-            chat_mode: "chat_agent".to_string(),
+            chat_mode: "chat".to_string(),
             default_effort: "high".to_string(),
             effort_override: String::new(),
             is_networking: true,
@@ -179,9 +179,9 @@ impl Config {
         if self.upstream.assistant_id.trim().is_empty() {
             self.upstream.assistant_id = DEFAULT_ASSISTANT_ID.to_string();
         }
-        if self.upstream.chat_mode.trim().is_empty() {
-            self.upstream.chat_mode = "chat_agent".to_string();
-        }
+        // 只允许普通对话模式：旧配置里的 chat_agent 会在加载/保存时迁移，
+        // 避免误触发消耗积分的任务链路。
+        self.upstream.chat_mode = "chat".to_string();
         if self.upstream.upload_from.trim().is_empty() {
             self.upstream.upload_from = "claw".to_string();
         }

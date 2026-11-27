@@ -386,7 +386,6 @@ async fn pipeline_inner(
         match piece {
             SplitPiece::Text(t) => {
                 if !t.is_empty() {
-                    full_text.push_str(&t);
                     let _ = tx.send(Ok(StreamItem::Text(t))).await;
                 }
             }
@@ -396,7 +395,6 @@ async fn pipeline_inner(
                     name: c.name,
                     arguments: c.arguments_json,
                 };
-                full_text.push_str(&call.arguments);
                 calls.push(call.clone());
                 let _ = tx.send(Ok(StreamItem::ToolCall(call))).await;
             }
@@ -456,16 +454,16 @@ fn client_closed() -> GatewayError {
 
 /// 消息正文（附件模式）：工具调用格式约定 + 附件清单与阅读顺序引导。
 /// files[0] = 对话上下文，files[1]（如存在）= 工具定义。
-fn build_instruction_with_files(files: &[UploadedFile], tool_format_rules: &str) -> String {
+fn build_instruction_with_files(
+    files: &[UploadedFile],
+    tool_format_rules: &str,
+) -> String {
     let mut s = String::new();
     if !tool_format_rules.is_empty() {
         s.push_str(tool_format_rules);
         s.push_str("\n\n");
     }
-    s.push_str(&format!(
-        "本次请求共附带 {} 个文件，请按以下顺序通读：\n",
-        files.len()
-    ));
+    s.push_str(&format!("本次请求共附带 {} 个文件，请按以下顺序通读：\n", files.len()));
     for (i, f) in files.iter().enumerate() {
         let desc = if i == 0 {
             "对话上下文：本次调用的完整对话历史，文末「下一步」为当前任务"

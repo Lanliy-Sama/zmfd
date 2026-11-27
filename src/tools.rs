@@ -44,23 +44,23 @@ pub fn instructions(tools: &[ToolDef], bias_kind: &str, bias_name: &str) -> Stri
 fn format_rules_lines(bias_kind: &str, bias_name: &str) -> Vec<String> {
     let mut lines: Vec<String> = vec![
         "[TOOL USE INSTRUCTIONS]".to_string(),
-        "你可以调用工具。当且仅当需要调用工具时，你的回复中输出如下格式的调用块（可多个，每个一块）：".to_string(),
+        "需要调用工具时，直接输出一个或多个如下格式的调用块，每个工具一块：".to_string(),
         String::new(),
         format!("{TOOL_BLOCK_OPEN}{{\"name\": \"<工具名>\", \"arguments\": {{ ... }}}}{TOOL_BLOCK_CLOSE}"),
         String::new(),
         "规则：".to_string(),
         "1. 只有确实要调用工具时才输出调用块；不需要调用工具时正常作答，不要提及本约定。".to_string(),
-        "2. arguments 必须是合法 JSON 对象，并符合对应工具的入参 Schema。".to_string(),
-        "3. 不要把调用块包在代码块或其他标记里。".to_string(),
+        "2. name 必须与「可用工具」中的名称完全一致；arguments 必须是符合对应入参 Schema 的合法 JSON 对象。".to_string(),
+        "3. 参数值必须来自当前用户请求、对话历史或工具结果；准确保留用户给出的名称、地点、路径和 URL，不得用示例值替代或自行更改。".to_string(),
+        "4. 决定调用后直接以 <tool> 开始；除调用块外不要输出前言、解释、代码围栏或其他标记。".to_string(),
     ];
     match bias_kind {
-        "required" => lines.push("4. 本次要求必须调用一个工具，不要直接给出普通回答。".to_string()),
+        "required" => lines.push("5. 本次必须至少调用一个工具，不要直接给出普通回答。".to_string()),
         "named" => lines.push(format!(
-            "4. 本次必须调用名为「{bias_name}」的工具，不要直接给出普通回答。"
+            "5. 本次必须调用名为「{bias_name}」的工具，不得改用其他工具，也不要直接给出普通回答。"
         )),
         _ => {}
     }
-    lines.push("[/TOOL USE INSTRUCTIONS]".to_string());
     lines
 }
 
@@ -72,19 +72,20 @@ pub fn format_rules(bias_kind: &str, bias_name: &str) -> String {
     }
     let mut lines: Vec<String> = vec![
         "[TOOL USE INSTRUCTIONS]".to_string(),
-        "你可以调用工具。当且仅当需要调用工具时，你的回复中输出如下格式的调用块（可多个，每个一块）：".to_string(),
+        "需要调用工具时，直接输出一个或多个如下格式的调用块，每个工具一块：".to_string(),
         String::new(),
         format!("{TOOL_BLOCK_OPEN}{{\"name\": \"<工具名>\", \"arguments\": {{ ... }}}}{TOOL_BLOCK_CLOSE}"),
         String::new(),
         "规则：".to_string(),
         "1. 只有确实要调用工具时才输出调用块；不需要调用工具时正常作答，不要提及本约定。".to_string(),
-        "2. arguments 必须是合法 JSON 对象，并符合「工具定义」文件中对应工具的入参 Schema。".to_string(),
-        "3. 不要把调用块包在代码块或其他标记里。".to_string(),
+        "2. name 必须与「工具定义」文件中的名称完全一致；arguments 必须是符合对应入参 Schema 的合法 JSON 对象。".to_string(),
+        "3. 参数值必须来自当前用户请求、对话历史或工具结果；准确保留用户给出的名称、地点、路径和 URL，不得用示例值替代或自行更改。".to_string(),
+        "4. 决定调用后直接以 <tool> 开始；除调用块外不要输出前言、解释、代码围栏或其他标记。".to_string(),
     ];
     match bias_kind {
-        "required" => lines.push("4. 本次要求必须调用一个工具，不要直接给出普通回答。".to_string()),
+        "required" => lines.push("5. 本次必须至少调用一个工具，不要直接给出普通回答。".to_string()),
         "named" => lines.push(format!(
-            "4. 本次必须调用名为「{bias_name}」的工具，不要直接给出普通回答。"
+            "5. 本次必须调用名为「{bias_name}」的工具，不得改用其他工具，也不要直接给出普通回答。"
         )),
         _ => {}
     }
@@ -170,26 +171,29 @@ impl ToolStreamSplitter {
                 break;
             };
 
-            // 先把开标签之前的正文安全发出，再从开标签处截断缓冲区。
-            // 这样即使闭标签迟迟未到，正文也不会滞留，且标签本身不会泄漏。
+            // 开标签之前的正文可以立即交付；进入块内后则必须保留整个块，
+            // 直到闭标签完整到达，避免把 JSON 或半个闭标签泄漏成正文。
             if open_pos > 0 {
                 out.push(SplitPiece::Text(self.buffer[..open_pos].to_string()));
                 self.buffer.drain(..open_pos);
             }
 
-            // 此时缓冲区以开标签开头。
             let is_call = self.buffer.starts_with(TOOL_CALL_OPEN);
             let (open_tag_end, close_tag) = if is_call {
                 match self.buffer.find('>') {
                     Some(gt) => (gt + 1, TOOL_CALL_CLOSE),
-                    None => break, // 开标签尚未接收完整，等待更多数据
+                    None if flush_rest => break,
+                    None => return out,
                 }
             } else {
                 (TOOL_BLOCK_OPEN.len(), TOOL_BLOCK_CLOSE)
             };
 
             let Some(close_rel) = self.buffer[open_tag_end..].find(close_tag) else {
-                break; // 闭标签未到，继续等
+                if flush_rest {
+                    break;
+                }
+                return out;
             };
             let close_start = open_tag_end + close_rel;
             let close_end = close_start + close_tag.len();
@@ -211,29 +215,21 @@ impl ToolStreamSplitter {
                 out.push(SplitPiece::Text(std::mem::take(&mut self.buffer)));
             }
         } else {
-            // 无完整块时，保留可能是任一标签前缀的尾部（含 </tool_call>），
-            // 否则闭标签被分片截断时整个已缓冲的块会作为正文泄漏、调用丢失。
-            let tags = [TOOL_BLOCK_OPEN, TOOL_CALL_OPEN, TOOL_BLOCK_CLOSE, TOOL_CALL_CLOSE];
-            let max_tag = tags.iter().map(|t| t.len()).max().unwrap_or(0);
+            // 块外正文即时交付，只持留可能是开标签前缀的尾部。
+            // 闭标签由上面的块内路径持留，不能在这里把块体当作正文发出。
             let mut hold = 0usize;
-            let chars: Vec<char> = self.buffer.chars().collect();
-            for k in 1..=max_tag {
-                if k > chars.len() {
-                    break;
-                }
-                let tail: String = chars[chars.len() - k..].iter().collect();
-                if tags.iter().any(|t| t.starts_with(&tail)) {
-                    hold = k;
+            for tag in [TOOL_BLOCK_OPEN, TOOL_CALL_OPEN] {
+                for k in 1..=tag.len().min(self.buffer.len()) {
+                    if self.buffer.ends_with(&tag[..k]) {
+                        hold = hold.max(k);
+                    }
                 }
             }
-            if hold > 0 {
-                let keep: String = chars[chars.len() - hold..].iter().collect();
-                let emit_len = chars.len() - hold;
-                let emit: String = chars[..emit_len].iter().collect();
-                if !emit.is_empty() {
-                    out.push(SplitPiece::Text(emit));
-                }
-                self.buffer = keep;
+            let emit_len = self.buffer.len() - hold;
+            if emit_len > 0 {
+                let keep = self.buffer.split_off(emit_len);
+                let emit = std::mem::replace(&mut self.buffer, keep);
+                out.push(SplitPiece::Text(emit));
             }
         }
         out
@@ -479,6 +475,56 @@ mod tests {
         assert_eq!(text, "xyz");
         let tools = all.iter().filter(|p| matches!(p, SplitPiece::Tool(_))).count();
         assert_eq!(tools, 1);
+    }
+
+    #[test]
+    fn splitter_streams_plain_text_immediately() {
+        let mut sp = ToolStreamSplitter::new(vec!["f".to_string()]);
+        let a = sp.feed("hello");
+        let b = sp.feed(" world");
+        let c = sp.flush();
+        let all: Vec<SplitPiece> = [a, b, c].concat();
+        let text: String = all
+            .iter()
+            .filter_map(|p| if let SplitPiece::Text(t) = p { Some(t.clone()) } else { None })
+            .collect();
+        assert_eq!(text, "hello world");
+    }
+
+    #[test]
+    fn splitter_handles_every_character_boundary() {
+        let raw = "前文<tool_call>{\"name\":\"get_weather\",\"arguments\":{\"city\":\"巴黎\"}}</tool_call>后文";
+        for split in raw.char_indices().map(|(i, _)| i).chain(std::iter::once(raw.len())) {
+            let mut sp = ToolStreamSplitter::new(vec!["get_weather".to_string()]);
+            let mut all = sp.feed(&raw[..split]);
+            all.extend(sp.feed(&raw[split..]));
+            all.extend(sp.flush());
+            let text: String = all
+                .iter()
+                .filter_map(|p| if let SplitPiece::Text(t) = p { Some(t.clone()) } else { None })
+                .collect();
+            assert_eq!(text, "前文后文", "split byte {split}");
+            let tools: Vec<&ParsedToolCall> = all
+                .iter()
+                .filter_map(|p| if let SplitPiece::Tool(t) = p { Some(t) } else { None })
+                .collect();
+            assert_eq!(tools.len(), 1, "split byte {split}");
+            assert_eq!(tools[0].name, "get_weather");
+            assert!(tools[0].arguments_json.contains("巴黎"));
+        }
+    }
+
+    #[test]
+    fn splitter_flushes_unclosed_block_as_text() {
+        let raw = "<tool>{\"name\":\"f\",\"arguments\":{}";
+        let mut sp = ToolStreamSplitter::new(vec!["f".to_string()]);
+        assert!(sp.feed(raw).is_empty());
+        let tail = sp.flush();
+        assert_eq!(tail.len(), 1);
+        match &tail[0] {
+            SplitPiece::Text(t) => assert_eq!(t, raw),
+            SplitPiece::Tool(_) => panic!("未闭合块不应识别为工具调用"),
+        }
     }
 
     #[test]

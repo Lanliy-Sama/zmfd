@@ -96,8 +96,8 @@
       <input type="text" id="f_assistant_id" />
       <div class="row">
         <div>
-          <label>chat_mode</label>
-          <input type="text" id="f_chat_mode" />
+          <label>chat_mode（固定普通对话）</label>
+          <input type="text" id="f_chat_mode" value="chat" readonly />
         </div>
         <div>
           <label>默认思考强度（客户端未指定时）</label>
@@ -270,7 +270,7 @@
       upstream: {
         base_url: $('f_base_url').value.trim(),
         assistant_id: $('f_assistant_id').value.trim(),
-        chat_mode: $('f_chat_mode').value.trim(),
+        chat_mode: 'chat',
         default_effort: $('f_default_effort').value,
         effort_override: $('f_effort_override').value,
         selected_model: $('f_selected_model').value.trim(),
