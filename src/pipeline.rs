@@ -237,7 +237,7 @@ async fn pipeline_inner(
     // 5. 统一的行处理循环：先逐块读流，流结束后衔接 decoder.finish() 的残余行
     //    （上游错误体可能不带换行结尾），所有行走同一套解析 / 重试 / 样本逻辑。
     let mut parser = UpstreamParser::new();
-    let mut splitter = ToolStreamSplitter::new_with_tools(canon.tools.clone());
+    let mut splitter = ToolStreamSplitter::new(canon.known_tool_names());
     let mut decoder = SseDecoder::new();
     let mut stream = resp_slot.take().unwrap().bytes_stream();
     let mut drained: VecDeque<String> = VecDeque::new();
