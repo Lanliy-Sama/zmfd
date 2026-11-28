@@ -401,6 +401,23 @@ async fn pipeline_inner(
         "tool_calls"
     } else if finish_reason == "content_filter" {
         "content_filter"
+    } else if canon.tool_choice_kind == "required"
+        || (canon.tool_choice_kind == "named" && !canon.tool_choice_name.is_empty())
+    {
+        // 客户端强制调用工具，但上游没有产出任何完整调用块，且也没有正文：
+        // 这是静默失败（通常是上游把调用块写到一半就停了）。返回明确错误，
+        // 而不是给 Agent 一个空响应让它卡住或误以为工具已执行。
+        if full_text.trim().is_empty() {
+            let raw = if raw_sample.is_empty() {
+                String::new()
+            } else {
+                format!("（上游响应前几行: {}）", raw_sample.join(" | "))
+            };
+            return Err(GatewayError::upstream(format!(
+                "上游要求强制工具调用，但未返回完整调用块{raw}"
+            )));
+        }
+        "stop"
     } else {
         "stop"
     };
