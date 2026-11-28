@@ -34,8 +34,11 @@ pub struct UpstreamConfig {
     pub delete_conversation: bool,
     /// 上传文件时的 from 字段（官方前端固定为 claw）。
     pub upload_from: String,
-    /// 上下文文件最大字符数（超出截断）。
+    /// 上下文文件最大字符数（超出拆分为多个附件）。
     pub max_context_chars: usize,
+    /// 单个附件最大字符数：超过时拆分为多个附件按顺序上传。
+    /// 上游对超大附件会拒绝或超时（实测 10 万字符开始不稳定）。
+    pub max_attachment_chars: usize,
     /// SSE 相邻数据包最大空闲秒数（超时判定流已死）。
     pub stream_idle_timeout_secs: u64,
     /// 单次请求总时长上限秒数。
@@ -56,6 +59,7 @@ impl UpstreamConfig {
             delete_conversation: true,
             upload_from: "claw".to_string(),
             max_context_chars: 200_000,
+            max_attachment_chars: 40_000,
             stream_idle_timeout_secs: 90,
             total_timeout_secs: 900,
         }
@@ -177,6 +181,13 @@ impl Config {
         }
         if self.upstream.max_context_chars < 2_000 {
             self.upstream.max_context_chars = 2_000;
+        }
+        // 缺失或非法的旧配置会得到 0：必须钳制到安全区间，否则分片会除零。
+        if self.upstream.max_attachment_chars < 2_000 {
+            self.upstream.max_attachment_chars = 40_000;
+        }
+        if self.upstream.max_attachment_chars > self.upstream.max_context_chars {
+            self.upstream.max_attachment_chars = self.upstream.max_context_chars;
         }
         if self.upstream.stream_idle_timeout_secs < 10 {
             self.upstream.stream_idle_timeout_secs = 10;

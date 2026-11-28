@@ -130,18 +130,32 @@ async fn pipeline_inner(
     let (token, slot, source) = state.tokens.get_access_token(state).await?;
     eprintln!("[zmfd] upstream slot={slot} source={source} model={selected_model} effort={effort}");
 
-    // 3. 上下文投递（强制双附件）：附件 1 = 对话上下文，附件 2 = 工具定义（仅当有工具）。
-    //    没有内联模式；上下文上传失败时重试附件，最终把错误返回给客户端。
+    // 3. 上下文投递（强制附件）：上下文按 max_attachment_chars 分片上传，
+    //    工具定义单独作为后置附件。没有内联模式；上传失败重试附件后返回错误。
     let ts = now_ms();
-    let context_file = upload_attachment(
-        state,
-        &token,
-        &format!("context-{ts}.md"),
-        doc.clone().into_bytes(),
-        3,
-    )
-    .await?;
-    let mut uploaded: Vec<UploadedFile> = vec![context_file];
+    let mut uploaded: Vec<UploadedFile> = Vec::new();
+    for (index, chunk) in split_by_chars(&doc, cfg.upstream.max_attachment_chars)
+        .into_iter()
+        .enumerate()
+    {
+        if chunk.trim().is_empty() {
+            continue;
+        }
+        let part_name = if index == 0 {
+            format!("context-{ts}.md")
+        } else {
+            format!("context-{ts}-part{}.md", index + 1)
+        };
+        let file = upload_attachment(
+            state,
+            &token,
+            &part_name,
+            chunk.into_bytes(),
+            3,
+        )
+        .await?;
+        uploaded.push(file);
+    }
     let mut tools_doc_attached = true;
     if !tools_doc.is_empty() {
         match upload_attachment(
@@ -223,7 +237,7 @@ async fn pipeline_inner(
     // 5. 统一的行处理循环：先逐块读流，流结束后衔接 decoder.finish() 的残余行
     //    （上游错误体可能不带换行结尾），所有行走同一套解析 / 重试 / 样本逻辑。
     let mut parser = UpstreamParser::new();
-    let mut splitter = ToolStreamSplitter::new(canon.known_tool_names());
+    let mut splitter = ToolStreamSplitter::new_with_tools(canon.tools.clone());
     let mut decoder = SseDecoder::new();
     let mut stream = resp_slot.take().unwrap().bytes_stream();
     let mut drained: VecDeque<String> = VecDeque::new();
@@ -425,16 +439,35 @@ fn build_instruction_with_files(
         s.push_str("\n\n");
     }
     s.push_str(&format!("本次请求共附带 {} 个文件，请按以下顺序通读：\n", files.len()));
+    let tools_start = files
+        .iter()
+        .position(|f| f.file_name.starts_with("tools-"));
+    let context_parts = tools_start.unwrap_or(files.len());
     for (i, f) in files.iter().enumerate() {
-        let desc = if i == 0 {
-            "对话上下文：本次调用的完整对话历史，文末「下一步」为当前任务"
+        if i >= context_parts {
+            s.push_str(&format!(
+                "{}. 《{}》—— 可用工具定义：所有可用工具的名称、说明与入参 Schema\n",
+                i + 1,
+                f.file_name
+            ));
+        } else if context_parts > 1 {
+            s.push_str(&format!(
+                "{}. 《{}》—— 对话上下文第 {} / {} 段：需按顺序拼接后才是完整对话历史\n",
+                i + 1,
+                f.file_name,
+                i + 1,
+                context_parts
+            ));
         } else {
-            "可用工具定义：所有可用工具的名称、说明与入参 Schema"
-        };
-        s.push_str(&format!("{}. 《{}》—— {}\n", i + 1, f.file_name, desc));
+            s.push_str(&format!(
+                "{}. 《{}》—— 对话上下文：本次调用的完整对话历史，文末「下一步」为当前任务\n",
+                i + 1,
+                f.file_name
+            ));
+        }
     }
     s.push_str(
-        "\n阅读顺序：先通读第 1 个文件明确当前任务；再查阅第 2 个文件（如存在）了解可用工具及各工具的入参 Schema；然后决定直接作答，或按上述约定输出工具调用块。\n除这些文件外没有其他上下文信息。\n",
+        "\n阅读顺序：先按顺序通读所有「对话上下文」文件（若分为多段，需拼接后才是完整历史），明确文末「下一步」的当前任务；再查阅「可用工具定义」文件（如存在）了解每个工具的入参 Schema；然后决定直接作答，或按上述约定输出工具调用块。\n除这些文件外没有其他上下文信息。\n",
     );
     s
 }
@@ -468,4 +501,62 @@ async fn upload_attachment(
 fn debug_line(line: &str) {
     let trimmed: String = line.chars().take(240).collect();
     eprintln!("[zmfd][debug] {trimmed}");
+}
+
+/// 按字符数切分文本；尽量在换行处断开，避免把一行拦腰截断。
+fn split_by_chars(text: &str, max_chars: usize) -> Vec<String> {
+    if max_chars == 0 || text.chars().count() <= max_chars {
+        return vec![text.to_string()];
+    }
+    let mut parts: Vec<String> = Vec::new();
+    let mut current = String::new();
+    let mut count = 0usize;
+
+    for ch in text.chars() {
+        if count >= max_chars && ch == '\n' {
+            current.push(ch);
+            parts.push(std::mem::take(&mut current));
+            count = 0;
+            continue;
+        }
+        if count >= max_chars {
+            parts.push(std::mem::take(&mut current));
+            count = 0;
+        }
+        current.push(ch);
+        count += 1;
+    }
+    if !current.is_empty() {
+        parts.push(current);
+    }
+    parts
+}
+
+#[cfg(test)]
+mod tests {
+    use super::split_by_chars;
+
+    #[test]
+    fn split_keeps_all_content_and_respects_limit() {
+        let text: String = (0..500).map(|i| format!("第{i}行内容\n")).collect();
+        let parts = split_by_chars(&text, 100);
+        assert!(parts.len() > 1);
+        let rejoined: String = parts.concat();
+        assert_eq!(rejoined, text, "分片必须无损重组");
+        for part in &parts {
+            assert!(
+                part.chars().count() <= 100 + 1,
+                "分片超限: {}",
+                part.chars().count()
+            );
+        }
+    }
+
+    #[test]
+    fn split_handles_no_newline_and_empty() {
+        let parts = split_by_chars("abcdefghij", 3);
+        assert_eq!(parts.concat(), "abcdefghij");
+        assert!(split_by_chars("", 10).len() <= 1);
+        assert_eq!(split_by_chars("abc", 0), vec!["abc".to_string()]);
+    }
 }
