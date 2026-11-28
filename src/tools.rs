@@ -160,6 +160,9 @@ pub enum SplitPiece {
 pub struct ToolStreamSplitter {
     known_names: Vec<String>,
     buffer: String,
+    /// 被丢弃的疑似工具草稿字节数（收集期不完整/畸形调用块）。
+    /// 管线据此区分「上游确实没内容」与「上游写了残块」。
+    dropped_drafts: usize,
 }
 
 impl ToolStreamSplitter {
@@ -167,7 +170,13 @@ impl ToolStreamSplitter {
         ToolStreamSplitter {
             known_names,
             buffer: String::new(),
+            dropped_drafts: 0,
         }
+    }
+
+    /// 已丢弃的疑似工具草稿字节数。
+    pub fn dropped_drafts(&self) -> usize {
+        self.dropped_drafts
     }
 
     pub fn feed(&mut self, text: &str) -> Vec<SplitPiece> {
@@ -181,6 +190,13 @@ impl ToolStreamSplitter {
 
     fn drain(&mut self, flush_rest: bool) -> Vec<SplitPiece> {
         let mut out: Vec<SplitPiece> = Vec::new();
+        // 本次请求没有工具：完全透明，正文原样透传（`<tool>` 只是普通文字）。
+        if self.known_names.is_empty() {
+            if !self.buffer.is_empty() {
+                out.push(SplitPiece::Text(std::mem::take(&mut self.buffer)));
+            }
+            return out;
+        }
         loop {
             // 找最早出现的块开头："<tool>" 或 "<tool_call"。
             let open_exact = self.buffer.find(TOOL_BLOCK_OPEN);
@@ -254,8 +270,11 @@ impl ToolStreamSplitter {
                 } else if !looks_like_tool_draft(&rest) {
                     // 普通正文：原样交付。
                     out.push(SplitPiece::Text(rest));
+                } else {
+                    // 疑似工具草稿：丢弃而不是泄漏成正文，避免客户端看到残缺
+                    // 调用块。同时记账，管线据此把「只剩草稿」判为上游失败。
+                    self.dropped_drafts += rest.len();
                 }
-                // 疑似工具草稿：丢弃而不是泄漏成正文，避免客户端看到残缺调用块。
             }
         } else {
             // 疑似畸形工具块可能没有精确开标签（如 `<toolname`）。
