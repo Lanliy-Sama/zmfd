@@ -3,185 +3,508 @@
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-<title>agentmore2api 配置面板</title>
+<title>agentmore2api · 控制台</title>
 <style>
   :root {
-    --bg: #0f1115; --card: #171a21; --card2: #1e222b; --border: #2a2f3a;
-    --text: #e6e9ef; --muted: #8b93a3; --accent: #4f8cff; --ok: #34c77b; --warn: #f0a73c; --err: #ef6461;
+    --bg: #0a0d12;
+    --bg-soft: #0f131b;
+    --surface: #141a24;
+    --surface-2: #1a2230;
+    --surface-3: #202a3a;
+    --border: #263143;
+    --border-soft: #1d2735;
+    --text: #e8edf6;
+    --muted: #8895a9;
+    --faint: #5f6d82;
+    --accent: #5b8cff;
+    --accent-2: #8b6cff;
+    --accent-soft: rgba(91, 140, 255, .12);
+    --ok: #3ddc97;
+    --warn: #f5b454;
+    --err: #ff6b6b;
+    --radius: 14px;
+    --radius-sm: 9px;
+    --shadow: 0 18px 48px rgba(0, 0, 0, .38);
     font-size: 14px;
   }
   * { box-sizing: border-box; }
-  body { margin: 0; background: var(--bg); color: var(--text); font-family: "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif; }
-  .wrap { max-width: 980px; margin: 0 auto; padding: 24px 16px 64px; }
-  h1 { font-size: 20px; margin: 0 0 4px; }
-  .sub { color: var(--muted); font-size: 12px; margin-bottom: 18px; }
-  .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 14px; }
-  .card { background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 16px; }
-  .card h2 { font-size: 15px; margin: 0 0 12px; color: var(--accent); }
-  label { display: block; margin: 10px 0 4px; color: var(--muted); font-size: 12px; }
-  input[type=text], input[type=password], input[type=number], select, textarea {
-    width: 100%; background: var(--card2); color: var(--text); border: 1px solid var(--border);
-    border-radius: 6px; padding: 8px 10px; font-size: 13px; outline: none;
+  html, body { min-height: 100%; }
+  body {
+    margin: 0;
+    color: var(--text);
+    font-family: "Segoe UI", "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
+    background:
+      radial-gradient(1100px 600px at 12% -8%, rgba(91, 140, 255, .13), transparent 60%),
+      radial-gradient(900px 520px at 92% 4%, rgba(139, 108, 255, .10), transparent 58%),
+      var(--bg);
+    -webkit-font-smoothing: antialiased;
   }
-  input:focus, select:focus, textarea:focus { border-color: var(--accent); }
-  textarea { resize: vertical; min-height: 64px; font-family: Consolas, monospace; }
-  .row { display: flex; gap: 10px; }
-  .row > * { flex: 1; }
-  .check { display: flex; align-items: center; gap: 8px; margin-top: 10px; color: var(--text); font-size: 13px; }
-  .check input { accent-color: var(--accent); }
-  .hint { color: var(--muted); font-size: 11px; margin-top: 4px; line-height: 1.5; }
-  .btns { display: flex; gap: 10px; margin-top: 18px; flex-wrap: wrap; }
-  button { background: var(--accent); color: #fff; border: none; border-radius: 8px; padding: 10px 18px; font-size: 14px; cursor: pointer; }
-  button.ghost { background: var(--card2); border: 1px solid var(--border); color: var(--text); }
-  button:disabled { opacity: .5; cursor: not-allowed; }
-  .pills { display: flex; gap: 8px; flex-wrap: wrap; margin: 10px 0 4px; }
-  .pill { background: var(--card2); border: 1px solid var(--border); border-radius: 999px; padding: 4px 12px; font-size: 12px; color: var(--muted); }
-  .pill b { color: var(--text); }
-  .pill.ok b { color: var(--ok); } .pill.warn b { color: var(--warn); } .pill.err b { color: var(--err); }
-  #toast { position: fixed; right: 16px; bottom: 16px; display: flex; flex-direction: column; gap: 8px; z-index: 99; }
-  .toast { background: var(--card2); border: 1px solid var(--border); border-left: 3px solid var(--accent); padding: 10px 14px; border-radius: 8px; font-size: 13px; max-width: 420px; }
-  .toast.ok { border-left-color: var(--ok); } .toast.err { border-left-color: var(--err); }
-  #loginMask { position: fixed; inset: 0; background: var(--bg); display: flex; align-items: center; justify-content: center; z-index: 100; }
-  #loginMask .box { width: 320px; background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 24px; }
-  pre.log { background: var(--card2); border: 1px solid var(--border); border-radius: 8px; padding: 10px; font-size: 12px; max-height: 220px; overflow: auto; white-space: pre-wrap; word-break: break-all; }
+  ::selection { background: rgba(91, 140, 255, .35); }
+
+  /* ---------- 顶栏 ---------- */
+  .topbar {
+    position: sticky; top: 0; z-index: 30;
+    display: flex; align-items: center; justify-content: space-between; gap: 16px;
+    padding: 14px 26px;
+    background: rgba(10, 13, 18, .82);
+    backdrop-filter: blur(18px);
+    border-bottom: 1px solid var(--border-soft);
+  }
+  .brand { display: flex; align-items: center; gap: 13px; min-width: 0; }
+  .brand-mark {
+    width: 38px; height: 38px; flex: none; border-radius: 11px;
+    background: linear-gradient(145deg, var(--accent), var(--accent-2));
+    box-shadow: 0 8px 22px rgba(91, 140, 255, .35), inset 0 1px 0 rgba(255,255,255,.25);
+    display: grid; place-items: center;
+    font-weight: 800; font-size: 17px; letter-spacing: -.5px; color: #fff;
+  }
+  .brand-text { min-width: 0; }
+  .brand-text h1 { margin: 0; font-size: 16px; font-weight: 650; letter-spacing: .2px; white-space: nowrap; }
+  .brand-text p { margin: 2px 0 0; font-size: 11.5px; color: var(--faint); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .top-right { display: flex; align-items: center; gap: 12px; flex: none; }
+  .live {
+    display: inline-flex; align-items: center; gap: 8px;
+    padding: 6px 12px; border-radius: 999px; font-size: 12px;
+    color: var(--ok); background: rgba(61, 220, 151, .09);
+    border: 1px solid rgba(61, 220, 151, .22);
+  }
+  .live .dot {
+    width: 7px; height: 7px; border-radius: 50%; background: var(--ok);
+    box-shadow: 0 0 0 0 rgba(61, 220, 151, .55); animation: pulse 2.2s infinite;
+  }
+  @keyframes pulse {
+    0% { box-shadow: 0 0 0 0 rgba(61, 220, 151, .5); }
+    70% { box-shadow: 0 0 0 7px rgba(61, 220, 151, 0); }
+    100% { box-shadow: 0 0 0 0 rgba(61, 220, 151, 0); }
+  }
+  .ver-chip {
+    font-size: 12px; color: var(--muted); padding: 6px 11px;
+    border-radius: 999px; background: var(--surface); border: 1px solid var(--border);
+    font-family: Consolas, "SF Mono", monospace;
+  }
+
+  /* ---------- 布局 ---------- */
+  .shell { display: flex; align-items: flex-start; gap: 0; min-height: calc(100vh - 67px); }
+  .sidebar {
+    position: sticky; top: 67px; flex: none; width: 232px;
+    height: calc(100vh - 67px);
+    padding: 22px 14px;
+    border-right: 1px solid var(--border-soft);
+    background: linear-gradient(180deg, rgba(20, 26, 36, .55), rgba(10, 13, 18, .15));
+  }
+  .side-label { font-size: 10.5px; letter-spacing: 1.4px; text-transform: uppercase; color: var(--faint); padding: 0 12px 12px; }
+  .nav { display: flex; flex-direction: column; gap: 4px; }
+  .nav button {
+    display: flex; align-items: center; gap: 11px; width: 100%;
+    padding: 10px 12px; border: 1px solid transparent; border-radius: var(--radius-sm);
+    background: transparent; color: var(--muted); font-size: 13.5px; text-align: left;
+    cursor: pointer; transition: all .16s ease;
+  }
+  .nav button svg { width: 17px; height: 17px; flex: none; opacity: .85; }
+  .nav button:hover { background: var(--surface); color: var(--text); }
+  .nav button.active {
+    color: #fff; background: linear-gradient(100deg, rgba(91,140,255,.20), rgba(139,108,255,.10));
+    border-color: rgba(91, 140, 255, .28);
+    box-shadow: inset 2px 0 0 var(--accent);
+  }
+  .nav button.active svg { opacity: 1; color: var(--accent); }
+  .side-foot { margin-top: 26px; padding: 13px 12px; border-top: 1px solid var(--border-soft); font-size: 11px; line-height: 1.65; color: var(--faint); }
+  .side-foot b { color: var(--muted); font-weight: 600; }
+
+  .main { flex: 1; min-width: 0; padding: 30px clamp(18px, 3vw, 44px) 130px; max-width: 1180px; }
+  .section { display: none; animation: fade .22s ease; }
+  .section.active { display: block; }
+  @keyframes fade { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: none; } }
+  .section-head { margin-bottom: 20px; }
+  .section-head .eyebrow { font-size: 11px; letter-spacing: 1.5px; text-transform: uppercase; color: var(--accent); font-weight: 650; }
+  .section-head h2 { margin: 6px 0 6px; font-size: 23px; font-weight: 650; letter-spacing: -.3px; }
+  .section-head p { margin: 0; color: var(--muted); font-size: 13px; line-height: 1.6; max-width: 720px; }
+
+  /* ---------- 卡片 / 指标 ---------- */
+  .grid { display: grid; gap: 16px; }
+  .grid.metrics { grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); }
+  .grid.cards { grid-template-columns: repeat(auto-fit, minmax(330px, 1fr)); }
+  .card {
+    background: linear-gradient(160deg, rgba(26, 34, 48, .92), rgba(18, 24, 34, .92));
+    border: 1px solid var(--border); border-radius: var(--radius);
+    padding: 20px; box-shadow: var(--shadow);
+  }
+  .card.span-2 { grid-column: 1 / -1; }
+  .card h3 { display: flex; align-items: center; gap: 9px; margin: 0 0 4px; font-size: 14.5px; font-weight: 620; }
+  .card h3 .ico {
+    width: 27px; height: 27px; border-radius: 8px; display: grid; place-items: center;
+    background: var(--accent-soft); color: var(--accent); flex: none;
+  }
+  .card h3 .ico svg { width: 15px; height: 15px; }
+  .card .desc { margin: 0 0 18px; font-size: 11.5px; color: var(--faint); line-height: 1.55; }
+
+  .metric { position: relative; overflow: hidden; }
+  .metric::after {
+    content: ''; position: absolute; right: -26px; top: -26px; width: 92px; height: 92px;
+    border-radius: 50%; background: radial-gradient(circle, rgba(91,140,255,.16), transparent 70%);
+  }
+  .metric .k { font-size: 11px; letter-spacing: .6px; text-transform: uppercase; color: var(--faint); }
+  .metric .v { margin-top: 12px; font-size: 25px; font-weight: 680; letter-spacing: -.6px; font-family: Consolas, "SF Mono", monospace; }
+  .metric .v.small { font-size: 14px; letter-spacing: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text); }
+  .metric .sub { margin-top: 8px; font-size: 11.5px; color: var(--muted); }
+
+  /* ---------- 表单 ---------- */
+  .fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 15px 18px; }
+  .field.full { grid-column: 1 / -1; }
+  .field label { display: block; margin: 0 0 7px; color: var(--muted); font-size: 12px; font-weight: 550; }
+  .field .hint { color: var(--faint); font-size: 11px; margin-top: 6px; line-height: 1.5; }
+  input[type=text], input[type=password], input[type=number], select, textarea {
+    width: 100%; background: var(--bg-soft); color: var(--text);
+    border: 1px solid var(--border); border-radius: var(--radius-sm);
+    padding: 10px 12px; font-size: 13px; outline: none; transition: border-color .16s, box-shadow .16s, background .16s;
+    font-family: inherit;
+  }
+  textarea { resize: vertical; min-height: 76px; font-family: Consolas, "SF Mono", monospace; line-height: 1.55; }
+  input::placeholder, textarea::placeholder { color: #4c5a6e; }
+  input:hover, select:hover, textarea:hover { border-color: #33415a; }
+  input:focus, select:focus, textarea:focus {
+    border-color: var(--accent); background: #0c111a;
+    box-shadow: 0 0 0 3px rgba(91, 140, 255, .14);
+  }
+  input.readonly { color: var(--faint); background: #0c1017; cursor: default; }
+  select { appearance: none; background-image: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%238895a9' stroke-width='2'><path d='M6 9l6 6 6-6'/></svg>"); background-repeat: no-repeat; background-position: right 11px center; background-size: 15px; padding-right: 34px; }
+  .checks { display: flex; flex-direction: column; gap: 10px; }
+  .check {
+    display: flex; align-items: center; gap: 12px; padding: 10px 12px;
+    background: var(--bg-soft); border: 1px solid var(--border-soft); border-radius: var(--radius-sm);
+    color: var(--text); font-size: 12.5px; cursor: pointer; transition: border-color .16s, background .16s;
+  }
+  .check:hover { border-color: #33415a; background: #111824; }
+  .check .check-desc { display: block; color: var(--faint); font-size: 11px; margin-top: 2px; }
+  .switch { appearance: none; flex: none; width: 38px; height: 21px; border-radius: 999px; background: #2b3648; border: 1px solid #35435a; position: relative; cursor: pointer; transition: background .18s, border-color .18s; }
+  .switch::after { content: ''; position: absolute; left: 2px; top: 2px; width: 15px; height: 15px; border-radius: 50%; background: #93a1b7; transition: transform .18s, background .18s; }
+  .switch:checked { background: linear-gradient(90deg, var(--accent), var(--accent-2)); border-color: transparent; }
+  .switch:checked::after { transform: translateX(17px); background: #fff; }
+
+  /* ---------- 总览说明 ---------- */
+  .feature-list { display: grid; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); gap: 12px; margin-top: 4px; }
+  .feature { display: flex; gap: 11px; padding: 13px; border: 1px solid var(--border-soft); border-radius: var(--radius-sm); background: rgba(10, 14, 20, .45); }
+  .feature .tick { flex: none; width: 20px; height: 20px; border-radius: 6px; background: rgba(61,220,151,.12); color: var(--ok); display: grid; place-items: center; font-size: 12px; font-weight: 700; }
+  .feature b { display: block; font-size: 12.5px; font-weight: 600; margin-bottom: 3px; }
+  .feature span { font-size: 11px; color: var(--faint); line-height: 1.5; }
+
+  /* ---------- 操作条 ---------- */
+  .actionbar {
+    position: fixed; left: 232px; right: 0; bottom: 0; z-index: 25;
+    display: flex; align-items: center; gap: 12px; flex-wrap: wrap;
+    padding: 13px clamp(18px, 3vw, 44px);
+    background: rgba(10, 13, 18, .88); backdrop-filter: blur(16px);
+    border-top: 1px solid var(--border);
+  }
+  .dirty { display: none; align-items: center; gap: 7px; font-size: 12px; color: var(--warn); }
+  .dirty.show { display: inline-flex; }
+  .dirty .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--warn); }
+  .bar-hint { font-size: 11.5px; color: var(--faint); margin-left: auto; }
+  button {
+    font-family: inherit; font-size: 13px; font-weight: 600; cursor: pointer;
+    border-radius: var(--radius-sm); padding: 10px 18px; transition: transform .12s, filter .16s, background .16s, opacity .16s;
+  }
+  button:active { transform: translateY(1px); }
+  button.primary {
+    color: #fff; border: 1px solid transparent;
+    background: linear-gradient(120deg, var(--accent), var(--accent-2));
+    box-shadow: 0 8px 22px rgba(91, 140, 255, .28);
+  }
+  button.primary:hover { filter: brightness(1.09); }
+  button.ghost { background: var(--surface-2); border: 1px solid var(--border); color: var(--text); }
+  button.ghost:hover { background: var(--surface-3); }
+  button:disabled { opacity: .55; cursor: not-allowed; transform: none; }
+  .btn-row { display: flex; gap: 10px; flex-wrap: wrap; }
+
+  pre.log {
+    background: #080c12; border: 1px solid var(--border); border-radius: var(--radius-sm);
+    padding: 14px; font-size: 12px; line-height: 1.55; max-height: 260px; overflow: auto;
+    white-space: pre-wrap; word-break: break-word; color: #b9c6d8; margin: 14px 0 0;
+    font-family: Consolas, "SF Mono", monospace;
+  }
+  pre.log:empty::before { content: '（暂无输出）'; color: var(--faint); }
+
+  /* ---------- Toast / 登录 ---------- */
+  #toast { position: fixed; right: 20px; bottom: 78px; display: flex; flex-direction: column; gap: 9px; z-index: 80; }
+  .toast {
+    display: flex; align-items: flex-start; gap: 10px; min-width: 250px; max-width: 420px;
+    background: var(--surface-2); border: 1px solid var(--border); border-left: 3px solid var(--accent);
+    padding: 12px 14px; border-radius: var(--radius-sm); font-size: 12.5px; line-height: 1.5;
+    box-shadow: var(--shadow); animation: toastIn .24s ease;
+  }
+  @keyframes toastIn { from { opacity: 0; transform: translateX(18px); } to { opacity: 1; transform: none; } }
+  .toast.ok { border-left-color: var(--ok); }
+  .toast.err { border-left-color: var(--err); }
+  .toast .t-ico { font-weight: 800; flex: none; }
+  .toast.ok .t-ico { color: var(--ok); } .toast.err .t-ico { color: var(--err); }
+
+  #loginMask {
+    position: fixed; inset: 0; z-index: 100; display: none; align-items: center; justify-content: center; padding: 20px;
+    background: radial-gradient(700px 420px at 50% 30%, rgba(91,140,255,.16), transparent 65%), rgba(6, 9, 14, .94);
+    backdrop-filter: blur(10px);
+  }
+  #loginMask .box {
+    width: 350px; max-width: 100%; padding: 30px;
+    background: linear-gradient(160deg, var(--surface), #101620);
+    border: 1px solid var(--border); border-radius: 18px; box-shadow: var(--shadow);
+  }
+  #loginMask .box h2 { margin: 16px 0 6px; font-size: 19px; }
+  #loginMask .box p { margin: 0 0 22px; font-size: 12px; color: var(--muted); line-height: 1.6; }
+  #loginMask .box label { display: block; margin: 0 0 7px; font-size: 12px; color: var(--muted); }
+  #loginMask .box .btns { margin-top: 18px; }
+  #loginMask .box button { width: 100%; }
+
+  /* ---------- 响应式 ---------- */
+  @media (max-width: 940px) {
+    .sidebar {
+      position: sticky; top: 67px; width: 100%; height: auto; padding: 10px 12px;
+      border-right: none; border-bottom: 1px solid var(--border-soft);
+      background: rgba(12, 16, 23, .92); backdrop-filter: blur(14px); z-index: 20;
+    }
+    .side-label, .side-foot { display: none; }
+    .nav { flex-direction: row; overflow-x: auto; gap: 6px; scrollbar-width: none; }
+    .nav::-webkit-scrollbar { display: none; }
+    .nav button { width: auto; flex: none; white-space: nowrap; padding: 8px 12px; font-size: 12.5px; }
+    .nav button.active { box-shadow: inset 0 -2px 0 var(--accent); }
+    .shell { flex-direction: column; }
+    .main { padding-top: 22px; }
+    .actionbar { left: 0; }
+    .bar-hint { display: none; }
+  }
+  @media (max-width: 620px) {
+    .topbar { padding: 12px 16px; }
+    .brand-text p { display: none; }
+    .live { display: none; }
+    .fields { grid-template-columns: 1fr; }
+    .main { padding-left: 16px; padding-right: 16px; }
+    .actionbar { padding: 11px 16px; }
+    .section-head h2 { font-size: 20px; }
+  }
 </style>
 </head>
 <body>
-<div id="loginMask" style="display:none">
+
+<div id="loginMask">
   <div class="box">
+    <div class="brand-mark">A</div>
     <h2>面板登录</h2>
-    <label>访问密码</label>
-    <input type="password" id="loginPwd" placeholder="请输入面板密码" />
-    <div class="btns"><button id="loginBtn">进入</button></div>
-    <div class="hint">密码在配置文件 panel_password 字段设置；留空表示无密码。</div>
+    <p>此网关已启用面板访问密码。请输入密码以读取与修改配置。</p>
+    <label for="loginPwd">访问密码</label>
+    <input type="password" id="loginPwd" placeholder="请输入面板密码" autocomplete="current-password" />
+    <div class="btns"><button class="primary" id="loginBtn">进入控制台</button></div>
   </div>
 </div>
 
-<div class="wrap">
-  <h1>agentmore2api 配置面板</h1>
-  <div class="sub">agentmore.chatglm.cn（对话模式）反向网关 · OpenAI Responses / Anthropic Messages · 每次调用新建会话并以附件发送上下文</div>
-
-  <div class="pills" id="statusPills">
-    <span class="pill">版本 <b id="pVer">-</b></span>
-    <span class="pill">并发 <b id="pConc">-</b></span>
-    <span class="pill">账号 <b id="pAcc">-</b></span>
-    <span class="pill">上游 <b id="pUp">-</b></span>
-  </div>
-
-  <div class="cards">
-    <div class="card">
-      <h2>监听与并发</h2>
-      <div class="row">
-        <div>
-          <label>监听地址（改后需重启）</label>
-          <input type="text" id="f_host" />
-        </div>
-        <div>
-          <label>端口（改后需重启）</label>
-          <input type="number" id="f_port" />
-        </div>
-      </div>
-      <label>上游最大并发（1 ~ 3）</label>
-      <input type="number" id="f_max_concurrency" min="1" max="3" />
-      <div class="hint">上游对并发敏感，超过会被限流；超限请求排队等待而非报错。</div>
-      <label>代理（可选，如 http://127.0.0.1:7897）</label>
-      <input type="text" id="f_proxy" />
-    </div>
-
-    <div class="card">
-      <h2>上游参数</h2>
-      <label>上游基址</label>
-      <input type="text" id="f_base_url" />
-      <label>assistant_id（对话模式默认助手，内置值已实测可用，一般无需修改）</label>
-      <input type="text" id="f_assistant_id" />
-      <div class="row">
-        <div>
-          <label>chat_mode（固定普通对话）</label>
-          <input type="text" id="f_chat_mode" value="chat" readonly />
-        </div>
-        <div>
-          <label>默认思考强度（客户端未指定时）</label>
-          <select id="f_default_effort">
-            <option value="low">low（快）</option>
-            <option value="high">high（深）</option>
-            <option value="max">max（极致）</option>
-          </select>
-        </div>
-      </div>
-      <label>强制思考强度（覆盖客户端请求，留空跟随客户端）</label>
-      <select id="f_effort_override">
-        <option value="">跟随客户端</option>
-        <option value="low">low（快）</option>
-        <option value="high">high（深）</option>
-        <option value="max">max（极致）</option>
-      </select>
-      <div class="row">
-        <div>
-          <label>默认上游模型（selected_model）</label>
-          <input type="text" id="f_selected_model" />
-        </div>
-        <div>
-          <label>上传 from 字段</label>
-          <input type="text" id="f_upload_from" />
-        </div>
-      </div>
-      <label>X-Sign 签名密钥（官方前端公开常量）</label>
-      <input type="text" id="f_sign_secret" />
-      <label>上下文最大字符数（附件超出截断）</label>
-      <input type="number" id="f_max_context_chars" />
-      <div class="row">
-        <div>
-          <label>流空闲超时（秒）</label>
-          <input type="number" id="f_stream_idle_timeout_secs" />
-        </div>
-        <div>
-          <label>总时长上限（秒）</label>
-          <input type="number" id="f_total_timeout_secs" />
-        </div>
-      </div>
-      <div class="check"><input type="checkbox" id="f_is_networking" /><span>允许上游联网搜索</span></div>
-      <div class="check"><input type="checkbox" id="f_delete_conversation" /><span>请求结束后删除上游会话</span></div>
-      <div class="check"><input type="checkbox" id="f_debug_log" /><span>调试日志（打印上游原始 SSE 行）</span></div>
-    </div>
-
-    <div class="card">
-      <h2>账号凭据</h2>
-      <label>refresh_token 账号池（每行一个）</label>
-      <textarea id="f_accounts" placeholder="浏览器登录 agentmore.chatglm.cn 后：DevTools → Application → Cookies → chatglm_refresh_token"></textarea>
-      <div class="check"><input type="checkbox" id="f_guest_fallback" /><span>无账号时回退游客令牌</span></div>
-      <div class="hint">refresh_token 会自动轮换并写回配置文件；多账号自动轮转。注意：游客令牌没有对话积分，仅用于鉴权链路验证。</div>
-    </div>
-
-    <div class="card">
-      <h2>模型与安全</h2>
-      <label>模型别名（每行 “别名=上游模型”）</label>
-      <textarea id="f_model_aliases" placeholder="gpt-4o=glm-5.3"></textarea>
-      <label>未知模型策略</label>
-      <select id="f_unknown_model_policy">
-        <option value="default">default（映射到默认上游模型）</option>
-        <option value="passthrough">passthrough（原样传给上游）</option>
-      </select>
-      <label>网关 API Key（每行一个；留空表示不鉴权）</label>
-      <textarea id="f_api_keys"></textarea>
-      <label>面板访问密码（留空 = 不鉴权，仅建议本机监听时使用）</label>
-      <input type="password" id="f_panel_password" />
-    </div>
-
-    <div class="card" style="grid-column: 1 / -1;">
-      <h2>连通性测试</h2>
-      <div class="btns" style="margin-top:0">
-        <button class="ghost" id="btnTestTokens">测试账号 / 游客令牌</button>
-        <button class="ghost" id="btnTestChat">测试对话往返（消耗一次上游调用）</button>
-      </div>
-      <pre class="log" id="testLog">（测试结果将显示在这里）</pre>
+<header class="topbar">
+  <div class="brand">
+    <div class="brand-mark">A</div>
+    <div class="brand-text">
+      <h1>agentmore2api <span style="color:var(--faint);font-weight:400">控制台</span></h1>
+      <p>agentmore.chatglm.cn 普通对话反向网关 · 附件上下文 · 实时流式</p>
     </div>
   </div>
-
-  <div class="btns">
-    <button id="btnSave">保存配置</button>
-    <button class="ghost" id="btnReload">放弃修改并重新加载</button>
+  <div class="top-right">
+    <span class="live"><span class="dot"></span>服务运行中</span>
+    <span class="ver-chip">v<span id="pVer">-</span></span>
   </div>
+</header>
+
+<div class="shell">
+  <aside class="sidebar">
+    <div class="side-label">控制台</div>
+    <nav class="nav" id="nav">
+      <button data-section="overview" class="active"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>总览</button>
+      <button data-section="network"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a15 15 0 0 1 0 18M12 3a15 15 0 0 0 0 18"/></svg>监听与并发</button>
+      <button data-section="upstream"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M4 17V9l8-5 8 5v8"/><path d="M9 21v-6h6v6M4 21h16"/></svg>上游参数</button>
+      <button data-section="accounts"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="9" cy="8" r="3.2"/><path d="M3 20c0-3.3 2.7-5.5 6-5.5s6 2.2 6 5.5"/><path d="M16 5.5a3 3 0 0 1 0 5.8M18 20h3c0-2.4-1.2-4.2-3-5"/></svg>账号凭据</button>
+      <button data-section="security"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 3l7 3v6c0 4.4-3 7.7-7 9-4-1.3-7-4.6-7-9V6l7-3z"/><path d="M9.5 12l1.8 1.8 3.4-3.6"/></svg>模型与安全</button>
+      <button data-section="diagnostics"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M4 4h16v12H8l-4 4V4z"/><path d="M8 9h8M8 12h5"/></svg>连通性测试</button>
+    </nav>
+    <div class="side-foot">
+      <b>热生效</b>：除监听地址 / 端口外，保存后立即生效。<br />
+      <b>附件-only</b>：上下文只通过附件投递，失败自动重试。
+    </div>
+  </aside>
+
+  <main class="main">
+
+    <!-- 总览 -->
+    <section class="section active" id="sec-overview">
+      <div class="section-head">
+        <div class="eyebrow">Dashboard</div>
+        <h2>运行总览</h2>
+        <p>网关将网页普通对话封装为 Anthropic Messages 与 OpenAI Responses，逐增量实时转发，并以附件形式投递完整上下文。</p>
+      </div>
+      <div class="grid metrics" style="margin-bottom:16px">
+        <div class="card metric"><div class="k">并发占用</div><div class="v" id="oConc">-/-</div><div class="sub">超限请求排队等待</div></div>
+        <div class="card metric"><div class="k">账号健康</div><div class="v" id="oAcc">-/-</div><div class="sub">refresh_token 自动轮转</div></div>
+        <div class="card metric"><div class="k">上游地址</div><div class="v small" id="oUp">-</div><div class="sub">普通对话 backend 分支</div></div>
+        <div class="card metric"><div class="k">对外协议</div><div class="v small" style="color:var(--accent)">2 个</div><div class="sub">Responses / Messages</div></div>
+      </div>
+      <div class="grid cards">
+        <div class="card span-2">
+          <h3><span class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M13 2L4 14h6l-1 8 9-12h-6l1-8z"/></svg></span>工作方式</h3>
+          <p class="desc">与网页端普通对话保持一致，不使用消耗积分的任务模式。</p>
+          <div class="feature-list">
+            <div class="feature"><span class="tick">✓</span><div><b>普通对话分支</b><span>固定 backend-api/assistant/stream，chat_mode 自动迁移为 chat。</span></div></div>
+            <div class="feature"><span class="tick">✓</span><div><b>附件-only 上下文</b><span>上下文与工具定义以附件上传；失败继续重试附件，不降级内联。</span></div></div>
+            <div class="feature"><span class="tick">✓</span><div><b>实时增量流</b><span>SSE 增量到达即转发；快照只补齐缺失后缀，不回放旧段。</span></div></div>
+            <div class="feature"><span class="tick">✓</span><div><b>工具调用桥</b><span>畸形标签与 JSON 自动抢救，还原为 tool_use / function_call。</span></div></div>
+          </div>
+        </div>
+        <div class="card span-2">
+          <h3><span class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><circle cx="12" cy="12" r="9"/><path d="M12 8v5M12 16.5v.5"/></svg></span>使用提示</h3>
+          <p class="desc">修改配置后点击底部「保存配置」；地址或端口变更需重启进程。</p>
+          <div class="feature-list">
+            <div class="feature"><span class="tick" style="background:rgba(91,140,255,.12);color:var(--accent)">i</span><div><b>快捷键</b><span>Ctrl / ⌘ + S 可快速保存当前配置。</span></div></div>
+            <div class="feature"><span class="tick" style="background:rgba(91,140,255,.12);color:var(--accent)">i</span><div><b>账号</b><span>需要带积分的 refresh_token；游客令牌仅用于鉴权链路验证。</span></div></div>
+            <div class="feature"><span class="tick" style="background:rgba(91,140,255,.12);color:var(--accent)">i</span><div><b>调试</b><span>开启调试日志后，上游原始 SSE 行会打印到 stderr。</span></div></div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 监听与并发 -->
+    <section class="section" id="sec-network">
+      <div class="section-head">
+        <div class="eyebrow">Network</div>
+        <h2>监听与并发</h2>
+        <p>设置本网关的监听地址、端口、上游并发闸门与可选代理。</p>
+      </div>
+      <div class="grid cards">
+        <div class="card span-2">
+          <h3><span class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M4 7h16M4 12h16M4 17h10"/></svg></span>网络设置</h3>
+          <p class="desc">监听地址与端口保存后不会立即切换，需要重启进程。</p>
+          <div class="fields">
+            <div class="field"><label for="f_host">监听地址</label><input type="text" id="f_host" /><div class="hint">默认 127.0.0.1，仅本机可访问。</div></div>
+            <div class="field"><label for="f_port">端口</label><input type="number" id="f_port" min="1" max="65535" /><div class="hint">默认 8795。</div></div>
+            <div class="field"><label for="f_max_concurrency">上游最大并发（1 ~ 3）</label><input type="number" id="f_max_concurrency" min="1" max="3" /><div class="hint">上游对并发敏感，超限请求排队等待而非报错。</div></div>
+            <div class="field"><label for="f_proxy">代理（可选）</label><input type="text" id="f_proxy" placeholder="http://127.0.0.1:7897" /><div class="hint">留空直连；填写后发往上游的请求会走代理。</div></div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 上游参数 -->
+    <section class="section" id="sec-upstream">
+      <div class="section-head">
+        <div class="eyebrow">Upstream</div>
+        <h2>上游参数</h2>
+        <p>普通对话端点、模型、思考强度、签名与超时设置。上下文始终以附件投递。</p>
+      </div>
+      <div class="grid cards">
+        <div class="card span-2">
+          <h3><span class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M12 3l8 4.5v9L12 21l-8-4.5v-9L12 3z"/><path d="M12 12l8-4.5M12 12v9M12 12L4 7.5"/></svg></span>连接与模型</h3>
+          <p class="desc">chat_mode 固定为普通对话，避免误入消耗积分的任务链路。</p>
+          <div class="fields">
+            <div class="field"><label for="f_base_url">上游基址</label><input type="text" id="f_base_url" /><div class="hint">不带末尾斜杠，默认 https://agentmore.chatglm.cn。</div></div>
+            <div class="field"><label for="f_assistant_id">assistant_id</label><input type="text" id="f_assistant_id" /><div class="hint">普通对话默认助手，内置值已实测可用。</div></div>
+            <div class="field"><label for="f_chat_mode">chat_mode（固定）</label><input type="text" id="f_chat_mode" value="chat" class="readonly" readonly /><div class="hint">旧 chat_agent 配置会自动迁移。</div></div>
+            <div class="field"><label for="f_selected_model">默认上游模型</label><input type="text" id="f_selected_model" /><div class="hint">selected_model，未知模型按下方策略处理。</div></div>
+            <div class="field"><label for="f_default_effort">默认思考强度</label><select id="f_default_effort"><option value="low">low（快）</option><option value="high">high（深）</option><option value="max">max（极致）</option></select><div class="hint">客户端未指定时使用。</div></div>
+            <div class="field"><label for="f_effort_override">强制思考强度</label><select id="f_effort_override"><option value="">跟随客户端</option><option value="low">low（快）</option><option value="high">high（深）</option><option value="max">max（极致）</option></select><div class="hint">非空时覆盖客户端请求的 reasoning_effort。</div></div>
+            <div class="field"><label for="f_upload_from">附件上传 from 字段</label><input type="text" id="f_upload_from" /><div class="hint">官方前端固定为 claw。</div></div>
+            <div class="field"><label for="f_sign_secret">X-Sign 签名密钥</label><input type="text" id="f_sign_secret" /><div class="hint">官方网页端公开常量，已内置默认值。</div></div>
+          </div>
+        </div>
+        <div class="card span-2">
+          <h3><span class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg></span>限流与行为</h3>
+          <p class="desc">上下文附件最大字符数与流超时；调试日志写入服务端 stderr。</p>
+          <div class="fields">
+            <div class="field"><label for="f_max_context_chars">上下文附件最大字符数</label><input type="number" id="f_max_context_chars" /><div class="hint">超长时保头保尾截断。</div></div>
+            <div class="field"><label for="f_stream_idle_timeout_secs">流空闲超时（秒）</label><input type="number" id="f_stream_idle_timeout_secs" /><div class="hint">相邻数据包最大空闲时间。</div></div>
+            <div class="field"><label for="f_total_timeout_secs">总时长上限（秒）</label><input type="number" id="f_total_timeout_secs" /><div class="hint">单次请求整体超时。</div></div>
+            <div class="field full">
+              <label style="margin-bottom:9px">运行开关</label>
+              <div class="checks">
+                <label class="check" for="f_is_networking"><input type="checkbox" class="switch" id="f_is_networking" /><span>允许上游联网搜索<span class="check-desc">普通对话可按需联网。</span></span></label>
+                <label class="check" for="f_delete_conversation"><input type="checkbox" class="switch" id="f_delete_conversation" /><span>请求结束后删除上游会话<span class="check-desc">保持上游会话列表干净。</span></span></label>
+                <label class="check" for="f_debug_log"><input type="checkbox" class="switch" id="f_debug_log" /><span>调试日志<span class="check-desc">打印上游原始 SSE 行（截断）到 stderr。</span></span></label>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 账号凭据 -->
+    <section class="section" id="sec-accounts">
+      <div class="section-head">
+        <div class="eyebrow">Credentials</div>
+        <h2>账号凭据</h2>
+        <p>配置 refresh_token 账号池。令牌轮换会自动写回配置文件，多账号按顺序轮转。</p>
+      </div>
+      <div class="grid cards">
+        <div class="card span-2">
+          <h3><span class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><rect x="3" y="6" width="18" height="13" rx="2"/><path d="M8 6V4h8v2M3 12h18"/></svg></span>refresh_token 账号池</h3>
+          <p class="desc">浏览器登录 agentmore.chatglm.cn 后，从 DevTools → Application → Cookies 复制 chatglm_refresh_token；每行一个。</p>
+          <div class="fields">
+            <div class="field full"><label for="f_accounts">账号列表</label><textarea id="f_accounts" placeholder="浏览器登录 agentmore.chatglm.cn 后：DevTools → Application → Cookies → chatglm_refresh_token"></textarea></div>
+            <div class="field full">
+              <label class="check" for="f_guest_fallback"><input type="checkbox" class="switch" id="f_guest_fallback" /><span>无账号时回退游客令牌<span class="check-desc">游客令牌没有对话积分，仅用于鉴权链路验证；真实对话需导入带积分账号。</span></span></label>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 模型与安全 -->
+    <section class="section" id="sec-security">
+      <div class="section-head">
+        <div class="eyebrow">Security</div>
+        <h2>模型与安全</h2>
+        <p>模型别名映射、未知模型策略，以及本网关的 API Key 与面板访问密码。</p>
+      </div>
+      <div class="grid cards">
+        <div class="card span-2">
+          <h3><span class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M4 6h7l2 2h7v11H4V6z"/><path d="M8 14h8"/></svg></span>模型映射</h3>
+          <p class="desc">客户端模型名到上游 selected_model 的映射。</p>
+          <div class="fields">
+            <div class="field full"><label for="f_model_aliases">模型别名（每行「别名=上游模型」）</label><textarea id="f_model_aliases" placeholder="gpt-4o=glm-5.3"></textarea></div>
+            <div class="field"><label for="f_unknown_model_policy">未知模型策略</label><select id="f_unknown_model_policy"><option value="default">default（映射到默认上游模型）</option><option value="passthrough">passthrough（原样传给上游）</option></select><div class="hint">对 glm-* 模型名会直接透传。</div></div>
+          </div>
+        </div>
+        <div class="card span-2">
+          <h3><span class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><rect x="4" y="10" width="16" height="10" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3"/></svg></span>访问控制</h3>
+          <p class="desc">留空表示不鉴权；仅在监听 127.0.0.1 时建议关闭鉴权。</p>
+          <div class="fields">
+            <div class="field full"><label for="f_api_keys">网关 API Key（每行一个）</label><textarea id="f_api_keys" placeholder="留空表示不鉴权"></textarea><div class="hint">支持 Authorization: Bearer &lt;key&gt; 或 x-api-key: &lt;key&gt;。</div></div>
+            <div class="field"><label for="f_panel_password">面板访问密码</label><input type="password" id="f_panel_password" placeholder="留空 = 不鉴权" /><div class="hint">设置后需通过页面登录，请求头 X-Panel-Password。</div></div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 连通性测试 -->
+    <section class="section" id="sec-diagnostics">
+      <div class="section-head">
+        <div class="eyebrow">Diagnostics</div>
+        <h2>连通性测试</h2>
+        <p>验证账号刷新与普通对话往返。测试对话会产生一次真实上游调用。</p>
+      </div>
+      <div class="grid cards">
+        <div class="card span-2">
+          <h3><span class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M5 12l4 4L19 6"/></svg></span>运行测试</h3>
+          <p class="desc">结果会显示在下方日志区域。</p>
+          <div class="btn-row">
+            <button class="ghost" id="btnTestTokens">测试账号 / 游客令牌</button>
+            <button class="ghost" id="btnTestChat">测试对话往返（消耗一次上游调用）</button>
+          </div>
+          <pre class="log" id="testLog"></pre>
+        </div>
+      </div>
+    </section>
+
+  </main>
 </div>
+
+<div class="actionbar">
+  <button class="primary" id="btnSave">保存配置</button>
+  <button class="ghost" id="btnReload">放弃修改</button>
+  <span class="dirty" id="dirtyBadge"><span class="dot"></span>有未保存的更改</span>
+  <span class="bar-hint">监听地址 / 端口需重启，其余热生效 · Ctrl/⌘ + S 快速保存</span>
+</div>
+
 <div id="toast"></div>
 
 <script>
@@ -189,21 +512,54 @@
   var cfg = null;
   var $ = function (id) { return document.getElementById(id); };
 
+  /* ---------- 导航 ---------- */
+  var navButtons = document.querySelectorAll('#nav button[data-section]');
+  function switchSection(name) {
+    var sections = document.querySelectorAll('.section');
+    for (var i = 0; i < sections.length; i++) {
+      sections[i].classList.toggle('active', sections[i].id === 'sec-' + name);
+    }
+    for (var j = 0; j < navButtons.length; j++) {
+      navButtons[j].classList.toggle('active', navButtons[j].getAttribute('data-section') === name);
+    }
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  }
+  for (var n = 0; n < navButtons.length; n++) {
+    (function (btn) {
+      btn.addEventListener('click', function () { switchSection(btn.getAttribute('data-section')); });
+    })(navButtons[n]);
+  }
+
+  /* ---------- 未保存标记 ---------- */
+  function setDirty() { $('dirtyBadge').classList.add('show'); }
+  function clearDirty() { $('dirtyBadge').classList.remove('show'); }
+  var formInputs = document.querySelectorAll('.section input, .section select, .section textarea');
+  for (var k = 0; k < formInputs.length; k++) {
+    formInputs[k].addEventListener('input', setDirty);
+    formInputs[k].addEventListener('change', setDirty);
+  }
+
+  /* ---------- Toast ---------- */
   function toast(msg, ok) {
     var el = document.createElement('div');
     el.className = 'toast ' + (ok === false ? 'err' : 'ok');
-    el.textContent = msg;
+    var ico = document.createElement('span');
+    ico.className = 't-ico';
+    ico.textContent = ok === false ? '!' : '✓';
+    var text = document.createElement('span');
+    text.textContent = msg;
+    el.appendChild(ico); el.appendChild(text);
     $('toast').appendChild(el);
-    setTimeout(function () { el.remove(); }, 5000);
+    setTimeout(function () { el.remove(); }, 5200);
   }
 
+  /* ---------- API ---------- */
   function headers() {
     var h = { 'Content-Type': 'application/json' };
     var pwd = sessionStorage.getItem('zmfd_panel_pwd');
     if (pwd) h['X-Panel-Password'] = pwd;
     return h;
   }
-
   function api(method, url, body) {
     return fetch(url, { method: method, headers: headers(), body: body ? JSON.stringify(body) : undefined })
       .then(function (r) { return r.json().then(function (j) { return { status: r.status, json: j }; }); });
@@ -222,9 +578,10 @@
     return map;
   }
   function aliasLines(m) {
-    return Object.keys(m || {}).map(function (k) { return k + '=' + m[k]; }).join('\n');
+    return Object.keys(m || {}).map(function (key) { return key + '=' + m[key]; }).join('\n');
   }
 
+  /* ---------- 配置读写 ---------- */
   function fillForm(c) {
     cfg = c;
     $('f_host').value = c.host; $('f_port').value = c.port;
@@ -232,7 +589,7 @@
     $('f_proxy').value = c.proxy || '';
     $('f_base_url').value = c.upstream.base_url;
     $('f_assistant_id').value = c.upstream.assistant_id;
-    $('f_chat_mode').value = c.upstream.chat_mode;
+    $('f_chat_mode').value = 'chat';
     $('f_default_effort').value = c.upstream.default_effort;
     $('f_effort_override').value = c.upstream.effort_override || '';
     $('f_selected_model').value = c.upstream.selected_model;
@@ -250,6 +607,7 @@
     $('f_unknown_model_policy').value = c.unknown_model_policy || 'default';
     $('f_api_keys').value = lines(c.api_keys);
     $('f_panel_password').value = c.panel_password || '';
+    clearDirty();
   }
 
   function collect() {
@@ -296,14 +654,16 @@
       var s = r.json;
       $('pVer').textContent = s.version || '-';
       var c = s.concurrency || {};
-      $('pConc').textContent = (c.limit - c.available) + '/' + c.limit;
+      var used = (c.limit || 0) - (c.available || 0);
+      $('oConc').textContent = used + '/' + (c.limit || '-');
       var accs = s.accounts || [];
       var healthy = accs.filter(function (a) { return a.health === 'healthy'; }).length;
-      $('pAcc').textContent = healthy + '/' + accs.length + (accs.length === 0 ? '（游客' + (s.guest_fallback ? '开' : '关') + '）' : '');
-      $('pUp').textContent = (s.upstream && s.upstream.base_url || '').replace(/^https?:\/\//, '');
+      $('oAcc').textContent = healthy + '/' + accs.length + (accs.length === 0 ? '（游客' + (s.guest_fallback ? '开' : '关') + '）' : '');
+      $('oUp').textContent = (s.upstream && s.upstream.base_url || '-').replace(/^https?:\/\//, '');
     }).catch(function () {});
   }
 
+  /* ---------- 登录 ---------- */
   $('loginBtn').addEventListener('click', function () {
     sessionStorage.setItem('zmfd_panel_pwd', $('loginPwd').value);
     api('GET', '/api/config').then(function (r) {
@@ -313,20 +673,40 @@
       refreshStatus();
     });
   });
-
-  $('btnSave').addEventListener('click', function () {
-    var btn = $('btnSave');
-    btn.disabled = true;
-    api('PUT', '/api/config', collect()).then(function (r) {
-      btn.disabled = false;
-      if (r.status === 401) { $('loginMask').style.display = 'flex'; return; }
-      if (r.json && r.json.ok) { toast('配置已保存并热生效（监听地址/端口需重启）'); loadConfig(); refreshStatus(); }
-      else { toast('保存失败: ' + ((r.json && r.json.error) || r.status), false); }
-    }).catch(function (e) { btn.disabled = false; toast('保存失败: ' + e, false); });
+  $('loginPwd').addEventListener('keydown', function (e) {
+    if (e.key === 'Enter') $('loginBtn').click();
   });
 
-  $('btnReload').addEventListener('click', loadConfig);
+  /* ---------- 保存 / 重载 ---------- */
+  function save() {
+    var btn = $('btnSave');
+    if (btn.disabled) return;
+    btn.disabled = true;
+    var original = btn.textContent;
+    btn.textContent = '保存中…';
+    api('PUT', '/api/config', collect()).then(function (r) {
+      btn.disabled = false;
+      btn.textContent = original;
+      if (r.status === 401) { $('loginMask').style.display = 'flex'; return; }
+      if (r.json && r.json.ok) {
+        clearDirty();
+        toast('配置已保存并热生效（监听地址/端口需重启）');
+        loadConfig(); refreshStatus();
+      } else {
+        toast('保存失败: ' + ((r.json && r.json.error) || r.status), false);
+      }
+    }).catch(function (e) {
+      btn.disabled = false; btn.textContent = original;
+      toast('保存失败: ' + e, false);
+    });
+  }
+  $('btnSave').addEventListener('click', save);
+  $('btnReload').addEventListener('click', function () { loadConfig(); toast('已重新加载配置'); });
+  document.addEventListener('keydown', function (e) {
+    if ((e.ctrlKey || e.metaKey) && (e.key === 's' || e.key === 'S')) { e.preventDefault(); save(); }
+  });
 
+  /* ---------- 测试 ---------- */
   $('btnTestTokens').addEventListener('click', function () {
     $('testLog').textContent = '正在测试…';
     api('POST', '/api/test', { mode: 'tokens' }).then(function (r) {
@@ -334,7 +714,6 @@
       $('testLog').textContent = JSON.stringify(r.json, null, 2);
     }).catch(function (e) { $('testLog').textContent = '请求失败: ' + e; });
   });
-
   $('btnTestChat').addEventListener('click', function () {
     $('testLog').textContent = '正在进行对话往返测试…';
     api('POST', '/api/test', { mode: 'chat' }).then(function (r) {
