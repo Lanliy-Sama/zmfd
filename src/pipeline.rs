@@ -134,10 +134,9 @@ async fn pipeline_inner(
     //    工具定义单独作为后置附件。没有内联模式；上传失败重试附件后返回错误。
     let ts = now_ms();
     let mut uploaded: Vec<UploadedFile> = Vec::new();
-    for (index, chunk) in split_by_chars(&doc, cfg.upstream.max_attachment_chars)
-        .into_iter()
-        .enumerate()
-    {
+    let context_parts = split_by_chars(&doc, cfg.upstream.max_attachment_chars);
+    let part_total = context_parts.len();
+    for (index, chunk) in context_parts.into_iter().enumerate() {
         if chunk.trim().is_empty() {
             continue;
         }
@@ -146,14 +145,22 @@ async fn pipeline_inner(
         } else {
             format!("context-{ts}-part{}.md", index + 1)
         };
-        let file = upload_attachment(
-            state,
-            &token,
-            &part_name,
-            chunk.into_bytes(),
-            3,
-        )
-        .await?;
+        // 分片内部写入显式编号与拼接说明：模型只读单个附件时也能知道
+        // 它属于同一份对话历史，避免把后续分片当成另一段独立对话。
+        let body = if part_total > 1 {
+            format!(
+                "<!-- 对话上下文 第 {cur}/{total} 段 -->\n\
+                 > 本文件是同一份对话历史的第 {cur} 段，共 {total} 段。\
+                 请把所有分段按编号 1..{total} 顺序拼接后，再依据文末「下一步」作答；\
+                 不要把某一段单独当作完整历史。\n\n{chunk}",
+                cur = index + 1,
+                total = part_total,
+                chunk = chunk,
+            )
+        } else {
+            chunk
+        };
+        let file = upload_attachment(state, &token, &part_name, body.into_bytes(), 3).await?;
         uploaded.push(file);
     }
     let mut tools_doc_attached = true;
