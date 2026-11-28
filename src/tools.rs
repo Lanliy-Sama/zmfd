@@ -899,16 +899,30 @@ mod tests {
     }
 
     #[test]
-    fn splitter_flushes_unclosed_block_as_text() {
+    fn splitter_drops_unclosed_tool_draft_instead_of_leaking() {
+        // 未闭合的调用块是草稿：收尾时必须丢弃，绝不能当正文泄漏。
         let raw = "<tool>{\"name\":\"f\",\"arguments\":{}";
         let mut sp = ToolStreamSplitter::new(vec!["f".to_string()]);
         assert!(sp.feed(raw).is_empty());
+        assert!(sp.flush().is_empty(), "未闭合工具草稿不应进入正文");
+    }
+
+    #[test]
+    fn splitter_still_emits_plain_text() {
+        // 守卫：没有工具调用痕迹的普通正文必须原样交付（流式即时 + 收尾兜底）。
+        let mut sp = ToolStreamSplitter::new(vec!["f".to_string()]);
+        let first = sp.feed("hello");
         let tail = sp.flush();
-        assert_eq!(tail.len(), 1);
-        match &tail[0] {
-            SplitPiece::Text(t) => assert_eq!(t, raw),
-            SplitPiece::Tool(_) => panic!("未闭合块不应识别为工具调用"),
-        }
+        let all: Vec<SplitPiece> = [first, tail].concat();
+        let text: String = all
+            .iter()
+            .filter_map(|p| if let SplitPiece::Text(t) = p { Some(t.clone()) } else { None })
+            .collect();
+        assert_eq!(text, "hello");
+        assert_eq!(
+            all.iter().filter(|p| matches!(p, SplitPiece::Tool(_))).count(),
+            0
+        );
     }
 
     #[test]

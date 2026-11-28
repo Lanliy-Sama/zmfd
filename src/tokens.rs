@@ -142,13 +142,22 @@ impl TokenManager {
 
     /// 立即刷新指定槽位（面板测试用）。返回 (是否成功, 错误信息)。
     pub async fn refresh_slot(&self, state: &AppState, slot: usize) -> (bool, String) {
-        let mut inner = self.inner.lock().await;
-        if slot >= inner.accounts.len() {
-            return (false, "槽位不存在".to_string());
-        }
-        let acct = &mut inner.accounts[slot];
-        match refresh_account(state, acct).await {
+        // 先把待刷新的账号快照取出并释放锁：网络请求绝不能在持有全局锁时进行，
+        // 否则一次慢刷新会阻塞所有对话请求与面板状态查询。
+        let snapshot = {
+            let inner = self.inner.lock().await;
+            match inner.accounts.get(slot) {
+                Some(acct) => acct.clone(),
+                None => return (false, "槽位不存在".to_string()),
+            }
+        };
+        let mut account = snapshot;
+        match refresh_account(state, &mut account).await {
             Ok((token, rotated)) => {
+                let mut inner = self.inner.lock().await;
+                if slot >= inner.accounts.len() {
+                    return (false, "槽位已不存在".to_string());
+                }
                 let mut rotated_changed = false;
                 {
                     let a = &mut inner.accounts[slot];
@@ -171,8 +180,11 @@ impl TokenManager {
                 (true, String::new())
             }
             Err(e) => {
-                acct.health = "refresh_failed".to_string();
-                acct.checked_at = now_ms();
+                let mut inner = self.inner.lock().await;
+                if let Some(a) = inner.accounts.get_mut(slot) {
+                    a.health = "refresh_failed".to_string();
+                    a.checked_at = now_ms();
+                }
                 (false, e.message)
             }
         }
