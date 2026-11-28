@@ -249,11 +249,13 @@ impl ToolStreamSplitter {
             if !self.buffer.is_empty() {
                 let rest = std::mem::take(&mut self.buffer);
                 let mut rescued = rescue_tool_fragments(&rest, &self.known_names);
-                if rescued.is_empty() {
-                    out.push(SplitPiece::Text(rest));
-                } else {
+                if !rescued.is_empty() {
                     out.append(&mut rescued);
+                } else if !looks_like_tool_draft(&rest) {
+                    // 普通正文：原样交付。
+                    out.push(SplitPiece::Text(rest));
                 }
+                // 疑似工具草稿：丢弃而不是泄漏成正文，避免客户端看到残缺调用块。
             }
         } else {
             // 疑似畸形工具块可能没有精确开标签（如 `<toolname`）。
@@ -432,6 +434,20 @@ fn rescue_tool_fragments(text: &str, known: &[String]) -> Vec<SplitPiece> {
         }
     }
     out
+}
+
+/// 判断一段残留文本是否像工具调用草稿（而不是普通正文）。
+///
+/// 命中任一特征即视为草稿：出现 `<tool` 标记、同时出现 name 与 arguments 键。
+/// 用于在收尾阶段避免把残缺的调用块当正文回吐给客户端。
+fn looks_like_tool_draft(text: &str) -> bool {
+    if text.contains("<tool") {
+        return true;
+    }
+    let lower = text.to_ascii_lowercase();
+    let has_name = lower.contains("\"name\"") || lower.contains("name:");
+    let has_args = lower.contains("\"arguments\"") || lower.contains("arguments:");
+    has_name && has_args
 }
 
 /// 在一个已闭合的工具区间里扫描全部调用。
