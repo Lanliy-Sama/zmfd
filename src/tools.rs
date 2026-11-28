@@ -419,9 +419,11 @@ fn rescue_tool_fragments(text: &str, known: &[String]) -> Vec<SplitPiece> {
             None => break,
         };
         let obj_start = search + rel;
-        let Some(obj_end) = balanced_json_end(&consumed[obj_start..]) else {
+        let Some(obj_len) = balanced_json_end(&consumed[obj_start..]) else {
             break;
         };
+        // balanced_json_end 返回的是相对切片起点的偏移，需换算成绝对下标。
+        let obj_end = obj_start + obj_len;
         let candidate = &consumed[obj_start..obj_end];
         if let Some(call) = parse_tool_block(candidate, known) {
             out.push(SplitPiece::Tool(call));
@@ -452,7 +454,9 @@ fn rescue_tagged_tool(fragment: &str, known: &[String]) -> Option<(ParsedToolCal
         return None;
     }
 
-    let obj_end = balanced_json_end(&fragment[obj_rel..])?;
+    let obj_len = balanced_json_end(&fragment[obj_rel..])?;
+    // 返回值相对 fragment[obj_rel..]，换算成相对 fragment 的结束位置。
+    let obj_end = obj_rel + obj_len;
     let candidate = &fragment[obj_rel..obj_end];
     let parsed = loose_json_parse(candidate)?;
     let Value::Object(map) = parsed else {
@@ -922,5 +926,30 @@ mod tests {
         assert_eq!(call.name, "write_file");
         assert!(call.arguments_json.contains("C:\\\\Users\\\\me\\\\a.txt"));
         assert!(call.arguments_json.contains("第一行"));
+    }
+
+    #[test]
+    fn rescue_does_not_panic_on_offset_confusion() {
+        // 回归：balanced_json_end 返回相对偏移，曾被当作绝对下标使用，
+        // 导致 obj_start > obj_end 的反向区间 panic，直接终止进程。
+        let raw = r#"{"name":"Bash","arguments":{"command":"dir"}} {"name":"Bash","arguments":{"command":"cd /"}}"#;
+        let pieces = rescue_tool_fragments(raw, &["Bash".to_string()]);
+        let tools: Vec<&ParsedToolCall> = pieces
+            .iter()
+            .filter_map(|p| if let SplitPiece::Tool(t) = p { Some(t) } else { None })
+            .collect();
+        assert_eq!(tools.len(), 2);
+    }
+
+    #[test]
+    fn rescue_handles_multiple_calls_in_one_span() {
+        // 回归：模型把多个调用塞进同一段 <tool>…</tool>，中间闭标签丢失。
+        let raw = concat!(
+            r#"<tool>{"name": "write_file", "arguments": {"file_path": "a.txt", "content": "甲"}}"#,
+            r#" <tool>{"name": "Bash", "arguments": {"command": "dir", "description": "列出"}}</tool>"#
+        );
+        let calls = rescue_tool_calls(raw, &["write_file".to_string(), "Bash".to_string()], &[]);
+        let names: Vec<&str> = calls.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, vec!["write_file", "Bash"]);
     }
 }
