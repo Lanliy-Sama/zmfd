@@ -223,25 +223,24 @@ impl ToolStreamSplitter {
             let close_end = close_start + close_tag.len();
 
             let body = self.buffer[open_tag_end..close_start].to_string();
-            match parse_tool_block(&body, &self.known_names).or_else(|| {
-                rescue_tool_fragments(&self.buffer[..close_end], &self.known_names)
-                    .into_iter()
-                    .next()
-                    .map(|piece| match piece {
-                        SplitPiece::Tool(call) => Some(call),
-                        _ => None,
-                    })
-                    .flatten()
-            }) {
-                Some(call) => out.push(SplitPiece::Tool(call)),
-                None => {
-                    // 块内 JSON 仍无法抢救时，保留到收尾；不要边流边把疑似
-                    // 工具块泄漏为正文。
-                    if flush_rest {
-                        break;
-                    }
-                    return out;
+            let mut calls: Vec<ParsedToolCall> = Vec::new();
+            if let Some(call) = parse_tool_block(&body, &self.known_names) {
+                calls.push(call);
+            } else {
+                // 畸形块：模型可能把多个调用塞进同一段标签，或写丢了中间的
+                // 闭标签。扫描整个区间内所有平衡 JSON 对象逐个抢救。
+                calls = scan_tool_calls(&self.buffer[..close_end], &self.known_names);
+            }
+            if calls.is_empty() {
+                // 块内 JSON 仍无法抢救时，保留到收尾；不要边流边把疑似
+                // 工具块泄漏为正文。
+                if flush_rest {
+                    break;
                 }
+                return out;
+            }
+            for call in calls {
+                out.push(SplitPiece::Tool(call));
             }
             self.buffer.drain(..close_end);
         }
@@ -433,6 +432,33 @@ fn rescue_tool_fragments(text: &str, known: &[String]) -> Vec<SplitPiece> {
         }
     }
     out
+}
+
+/// 在一个已闭合的工具区间里扫描全部调用。
+///
+/// 模型常见瑕疵：把多个调用写进同一段 `<tool>…</tool>`，中间的闭标签丢失；
+/// 或把 `<tool>` 写成 `<toolname `。这里不依赖标签位置，扫描区间内每个平衡
+/// JSON 对象并尝试解析，能得到几个就返回几个。
+fn scan_tool_calls(span: &str, known: &[String]) -> Vec<ParsedToolCall> {
+    let mut calls: Vec<ParsedToolCall> = Vec::new();
+    let mut search = 0usize;
+    while search < span.len() {
+        let Some(rel) = span[search..].find('{') else {
+            break;
+        };
+        let obj_start = search + rel;
+        let Some(obj_len) = balanced_json_end(&span[obj_start..]) else {
+            break;
+        };
+        let obj_end = obj_start + obj_len;
+        if let Some(call) = parse_tool_block(&span[obj_start..obj_end], known) {
+            calls.push(call);
+            search = obj_end;
+        } else {
+            search = obj_start + 1;
+        }
+    }
+    calls
 }
 
 /// 从 `<tool...` 畸形标签中恢复一次调用。返回 `(调用, 消费的 arguments 结束位置)`。
@@ -948,7 +974,7 @@ mod tests {
             r#"<tool>{"name": "write_file", "arguments": {"file_path": "a.txt", "content": "甲"}}"#,
             r#" <tool>{"name": "Bash", "arguments": {"command": "dir", "description": "列出"}}</tool>"#
         );
-        let calls = rescue_tool_calls(raw, &["write_file".to_string(), "Bash".to_string()], &[]);
+        let calls = scan_tool_calls(raw, &["write_file".to_string(), "Bash".to_string()]);
         let names: Vec<&str> = calls.iter().map(|c| c.name.as_str()).collect();
         assert_eq!(names, vec!["write_file", "Bash"]);
     }
