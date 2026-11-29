@@ -318,7 +318,9 @@ async fn pipeline_inner(
                 .await
                 .is_err()
             {
-                return Err(client_closed());
+                // 统一走循环出口：错误路径同样要先清理上游会话。
+                upstream_error = Some(client_closed());
+                break 'outer;
             }
         }
         if !ev.text.is_empty() {
@@ -329,7 +331,8 @@ async fn pipeline_inner(
                         if !t.is_empty() {
                             emitted_chars += t.chars().count();
                             if tx.send(Ok(StreamItem::Text(t))).await.is_err() {
-                                return Err(client_closed());
+                                upstream_error = Some(client_closed());
+                                break 'outer;
                             }
                         }
                     }
@@ -341,7 +344,8 @@ async fn pipeline_inner(
                         };
                         calls.push(call.clone());
                         if tx.send(Ok(StreamItem::ToolCall(call))).await.is_err() {
-                            return Err(client_closed());
+                            upstream_error = Some(client_closed());
+                            break 'outer;
                         }
                     }
                 }
@@ -390,65 +394,23 @@ async fn pipeline_inner(
         }
     }
 
-    if let Some(e) = upstream_error {
-        return Err(e);
-    }
-    if !got_finish {
-        let raw = if raw_sample.is_empty() {
-            String::new()
-        } else {
-            format!("（上游响应前几行: {}）", raw_sample.join(" | "))
-        };
-        return Err(GatewayError::upstream(format!(
-            "上游连接结束但未收到完成标记{raw}"
-        )));
-    }
+    // 6. 收尾：错误路径与成功路径统一经过这里，确保「调用后自动删除上游
+    //    会话」在失败时同样生效（此前失败提前 return 会留下孤儿会话）。
+    let result = build_pipeline_result(
+        upstream_error,
+        got_finish,
+        &raw_sample,
+        &splitter,
+        emitted_chars,
+        calls.is_empty(),
+        &canon,
+        finish_reason,
+        &instruction,
+        &doc,
+        &full_text,
+        &full_reasoning,
+    );
 
-    // 只剩「残缺工具草稿」而没有完整调用：若同时也没有任何正文发给客户端，
-    // 说明本次上游什么有效内容都没产出，明确报错以便客户端重试；
-    // 若正文已经发出，则保留正文，仅丢弃尾部草稿（不毁掉已成功的回答）。
-    if calls.is_empty() && splitter.dropped_drafts() > 0 && emitted_chars == 0 {
-        let raw = if raw_sample.is_empty() {
-            String::new()
-        } else {
-            format!("（上游响应前几行: {}）", raw_sample.join(" | "))
-        };
-        return Err(GatewayError::upstream(format!(
-            "上游返回了残缺工具调用块（已丢弃 {} 字节），请重试{raw}",
-            splitter.dropped_drafts()
-        )));
-    }
-
-    let finish = if !calls.is_empty() {
-        "tool_calls"
-    } else if finish_reason == "content_filter" {
-        "content_filter"
-    } else if canon.tool_choice_kind == "required"
-        || (canon.tool_choice_kind == "named" && !canon.tool_choice_name.is_empty())
-    {
-        // 客户端强制要求调用工具，但上游没有产出任何完整调用块。
-        // 即便它改写成一段散文，也满足不了调用方的契约，明确报错。
-        let raw = if raw_sample.is_empty() {
-            String::new()
-        } else {
-            format!("（上游响应前几行: {}）", raw_sample.join(" | "))
-        };
-        return Err(GatewayError::upstream(format!(
-            "上游要求强制工具调用，但未返回完整调用块{raw}"
-        )));
-    } else {
-        "stop"
-    };
-
-    // usage 为本地估算（上游不返回真实值）。
-    let mut input_text = instruction.clone();
-    input_text.push_str(&doc);
-    let usage_in = estimate_tokens(&input_text);
-    let mut output_text = full_text.clone();
-    output_text.push_str(&full_reasoning);
-    let usage_out = estimate_tokens(&output_text);
-
-    // 6. 尽力清理上游会话。
     if cfg.upstream.delete_conversation && !conversation_id.is_empty() {
         let st = state.clone();
         let tok = token.clone();
@@ -457,6 +419,75 @@ async fn pipeline_inner(
             upstream::delete_conversation(&st, &tok, &cid).await;
         });
     }
+
+    result
+}
+
+/// 收尾判定：把成功/各类失败映射为 PipelineDone 或 GatewayError。
+/// 与主循环分离，错误路径也统一经过（不再提前 return 跳过会话清理）。
+#[allow(clippy::too_many_arguments)]
+fn build_pipeline_result(
+    upstream_error: Option<GatewayError>,
+    got_finish: bool,
+    raw_sample: &[String],
+    splitter: &ToolStreamSplitter,
+    emitted_chars: usize,
+    calls_empty: bool,
+    canon: &CanonRequest,
+    finish_reason: String,
+    instruction: &str,
+    doc: &str,
+    full_text: &str,
+    full_reasoning: &str,
+) -> Result<PipelineDone, GatewayError> {
+    let raw_tail = if raw_sample.is_empty() {
+        String::new()
+    } else {
+        format!("（上游响应前几行: {}）", raw_sample.join(" | "))
+    };
+
+    if let Some(e) = upstream_error {
+        return Err(e);
+    }
+    if !got_finish {
+        return Err(GatewayError::upstream(format!(
+            "上游连接结束但未收到完成标记{raw_tail}"
+        )));
+    }
+
+    // 只剩「残缺工具草稿」而没有完整调用：若同时也没有任何正文发给客户端，
+    // 说明本次上游什么有效内容都没产出，明确报错以便客户端重试；
+    // 若正文已经发出，则保留正文，仅丢弃尾部草稿（不毁掉已成功的回答）。
+    if calls_empty && splitter.dropped_drafts() > 0 && emitted_chars == 0 {
+        return Err(GatewayError::upstream(format!(
+            "上游返回了残缺工具调用块（已丢弃 {} 字节），请重试{raw_tail}",
+            splitter.dropped_drafts()
+        )));
+    }
+
+    let finish = if !calls_empty {
+        "tool_calls"
+    } else if finish_reason == "content_filter" {
+        "content_filter"
+    } else if canon.tool_choice_kind == "required"
+        || (canon.tool_choice_kind == "named" && !canon.tool_choice_name.is_empty())
+    {
+        // 客户端强制要求调用工具，但上游没有产出任何完整调用块。
+        // 即便它改写成一段散文，也满足不了调用方的契约，明确报错。
+        return Err(GatewayError::upstream(format!(
+            "上游要求强制工具调用，但未返回完整调用块{raw_tail}"
+        )));
+    } else {
+        "stop"
+    };
+
+    // usage 为本地估算（上游不返回真实值）。
+    let mut input_text = instruction.to_string();
+    input_text.push_str(doc);
+    let usage_in = estimate_tokens(&input_text);
+    let mut output_text = full_text.to_string();
+    output_text.push_str(full_reasoning);
+    let usage_out = estimate_tokens(&output_text);
 
     Ok(PipelineDone {
         finish_reason: finish.to_string(),
