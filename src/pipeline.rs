@@ -257,7 +257,14 @@ async fn pipeline_inner(
             upstream_error = Some(GatewayError::timeout("上游响应超过总时长上限"));
             break 'outer;
         }
-        let line: String = if !stream_done {
+        // 每轮优先消化队列中未处理的行，再等待下一个网络分块。
+        // 此前只有每个分块的首行会被立即处理，其余行全部积压在队列里，
+        // 直到流关闭才补处理；而上游的 `data: [DONE]` 一到就整段跳出，
+        // 分块边界落在 [DONE] 上时，队列里所有尚未处理的帧会被整体丢弃
+        // （表现为工具块只剩零碎片段、正文丢失，且随分块边界随机出现）。
+        let line: String = if let Some(l) = drained.pop_front() {
+            l
+        } else if !stream_done {
             match tokio::time::timeout(idle, stream.next()).await {
                 Err(_) => {
                     upstream_error = Some(GatewayError::timeout("上游流空闲超时"));
@@ -278,21 +285,15 @@ async fn pipeline_inner(
                     break 'outer;
                 }
                 Ok(Some(Ok(bytes))) => {
-                    let mut lines = decoder.push(&bytes);
-                    if lines.is_empty() {
-                        continue 'outer;
-                    }
-                    for l in lines.drain(1..) {
+                    for l in decoder.push(&bytes) {
                         drained.push_back(l);
                     }
-                    lines.remove(0)
+                    continue 'outer;
                 }
             }
         } else {
-            match drained.pop_front() {
-                Some(l) => l,
-                None => break 'outer,
-            }
+            // 流已结束且队列已清空：正常收尾。
+            break 'outer;
         };
 
         if raw_sample.len() < 3 {
