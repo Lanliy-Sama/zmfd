@@ -230,10 +230,20 @@ impl ToolStreamSplitter {
             };
 
             let Some(close_rel) = self.buffer[open_tag_end..].find(close_tag) else {
-                if flush_rest {
+                if !flush_rest {
+                    return out;
+                }
+                // 流已结束但没有闭标签：上游常把调用块写到 `}}}` 就断掉。
+                // 只要块内 JSON 本身完整，就仍然还原为调用，而不是丢弃。
+                let calls = scan_tool_calls(&self.buffer, &self.known_names);
+                if calls.is_empty() {
                     break;
                 }
-                return out;
+                for call in calls {
+                    out.push(SplitPiece::Tool(call));
+                }
+                self.buffer.clear();
+                break;
             };
             let close_start = open_tag_end + close_rel;
             let close_end = close_start + close_tag.len();

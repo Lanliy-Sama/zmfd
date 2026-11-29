@@ -403,9 +403,10 @@ async fn pipeline_inner(
         )));
     }
 
-    // 只剩「残缺工具草稿」而没有完整调用，也不能算成功：
-    // 客户端（尤其 Agent）会看到空回答或碎片正文，误以为模型放弃调用。
-    if calls.is_empty() && splitter.dropped_drafts() > 0 {
+    // 只剩「残缺工具草稿」而没有完整调用：若同时也没有任何正文发给客户端，
+    // 说明本次上游什么有效内容都没产出，明确报错以便客户端重试；
+    // 若正文已经发出，则保留正文，仅丢弃尾部草稿（不毁掉已成功的回答）。
+    if calls.is_empty() && splitter.dropped_drafts() > 0 && emitted_chars == 0 {
         let raw = if raw_sample.is_empty() {
             String::new()
         } else {
@@ -424,19 +425,16 @@ async fn pipeline_inner(
     } else if canon.tool_choice_kind == "required"
         || (canon.tool_choice_kind == "named" && !canon.tool_choice_name.is_empty())
     {
-        // 客户端强制调用工具，但上游没有产出任何完整调用块，且也没有
-        // 任何正文真正发给客户端：这是静默失败。返回明确错误，而不是空成功。
-        if emitted_chars == 0 {
-            let raw = if raw_sample.is_empty() {
-                String::new()
-            } else {
-                format!("（上游响应前几行: {}）", raw_sample.join(" | "))
-            };
-            return Err(GatewayError::upstream(format!(
-                "上游要求强制工具调用，但未返回完整调用块{raw}"
-            )));
-        }
-        "stop"
+        // 客户端强制要求调用工具，但上游没有产出任何完整调用块。
+        // 即便它改写成一段散文，也满足不了调用方的契约，明确报错。
+        let raw = if raw_sample.is_empty() {
+            String::new()
+        } else {
+            format!("（上游响应前几行: {}）", raw_sample.join(" | "))
+        };
+        return Err(GatewayError::upstream(format!(
+            "上游要求强制工具调用，但未返回完整调用块{raw}"
+        )));
     } else {
         "stop"
     };
