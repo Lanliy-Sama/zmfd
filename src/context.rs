@@ -11,6 +11,21 @@
 
 use crate::proto::{CanonRequest, Role};
 
+/// 上游会从附件正文里删掉小写字面量 `tool` + `_` + `call`（真机实测：正文与模型
+/// 输出方向都正常，只有附件读取方向被过滤）。这里用私有区占位符替换，并在文档
+/// 开头说明还原规则，避免历史里的代码/日志被悄悄删掉。
+const FILTERED: &str = "tool\u{005f}call";
+const FILTERED_PLACEHOLDER: &str = "\u{27e6}tool_call\u{27e7}";
+
+/// 附件顶部的还原说明（不含被过滤字面量本身）。
+const SANITIZE_NOTE: &str = "> 说明：文中出现 `⟦tool_call⟧` 处，原文为下划线连接的 tool 与 call 两词，\
+阅读与理解时请按原词还原；这是为了绕过附件通道的字符过滤，不要把它当作特殊标记。\n";
+
+/// 把上游会在附件里删掉的字面量替换为占位符。
+fn sanitize_for_attachment(text: &str) -> String {
+    text.replace(FILTERED, FILTERED_PLACEHOLDER)
+}
+
 /// 构建上下文文档。超过 max_chars 时从尾部丢弃最旧的历史。
 pub fn build_context_document(canon: &CanonRequest, max_chars: usize) -> String {
     // 「下一步」在前：上游超限只丢尾部，把任务指令放在文首才不会被截掉。
@@ -19,12 +34,15 @@ pub fn build_context_document(canon: &CanonRequest, max_chars: usize) -> String 
     doc.push_str("# 对话上下文\n\n");
     doc.push_str("> 本文件是一次 API 调用传入的完整对话历史（可能包含多轮）。请通读全部内容。\n");
     doc.push_str("> 文末为对话历史，按时间倒序排列：越靠前的段落越新。\n\n");
+    doc.push_str(SANITIZE_NOTE);
+    doc.push('\n');
     doc.push_str("## 下一步\n");
     doc.push_str("请基于以下对话历史，以 assistant 身份生成下一条回复：\n");
     doc.push_str("1. 直接输出回复内容本身，不要复述历史，不要解释本文件的机制。\n");
     doc.push_str("2. 最新的一条消息是 [user] 时，回复该消息；是 [tool 结果] 时，基于结果继续。\n");
-    doc.push_str("3. 若消息正文中有 [TOOL USE INSTRUCTIONS] 且本次确实需要调用工具，按其约定的 <tool> 块格式输出；否则正常作答。\n\n");
-    doc.push_str("---\n\n");
+    doc.push_str("3. 若消息正文中有 [TOOL USE INSTRUCTIONS] 且本次确实需要调用工具，按其约定的 <tool> 块格式输出；否则正常作答。\n");
+    // 注意：这里的「本文件的机制」等说明本身不含被过滤字面量，无需转义。
+    doc.push_str("\n---\n\n");
     doc.push_str("## 对话历史（新 → 旧）\n\n");
 
     // 历史倒序：最近的轮次紧跟在任务指令之后，确保落在可见窗口内。
@@ -56,7 +74,8 @@ pub fn build_context_document(canon: &CanonRequest, max_chars: usize) -> String 
         doc.push_str(&format!("## {head}\n{body}\n\n", head = head, body = body.trim_end()));
     }
 
-    truncate_tail(&doc, max_chars)
+    // 先转义再截断：转义会改变长度，顺序反了会让最终投递量超过上限。
+    truncate_tail(&sanitize_for_attachment(&doc), max_chars)
 }
 
 /// 超长时丢弃尾部：上游只保证前约 21 万字符可见，且被截断的是尾部。
@@ -132,5 +151,21 @@ mod tests {
         let doc = build_context_document(&canon, 100_000);
         assert!(!doc.contains("已省略"), "未超限不应出现省略标记");
         assert!(doc.contains("短问题"));
+    }
+
+    #[test]
+    fn filtered_literal_is_escaped_in_document() {
+        // 上游会从附件里删掉小写 tool+_+call：必须转义成占位符，否则历史里的
+        // 代码或日志片段会被悄悄吞掉（真机附件实测确认）。
+        let canon = request_with(&[
+            ("调用 scan_tool_calls(span) 时出错", Role::User),
+            ("TOOL_CALL_OPEN 与 <tool> 不受影响", Role::Assistant),
+        ]);
+        let doc = build_context_document(&canon, 100_000);
+        assert!(!doc.contains(FILTERED), "文档里不得残留会被上游删除的字面量");
+        assert!(doc.contains(FILTERED_PLACEHOLDER), "应替换为占位符");
+        assert!(doc.contains("TOOL_CALL_OPEN"), "大写形态不受过滤，应原样保留");
+        assert!(doc.contains("<tool>"), "块标签不受过滤，应原样保留");
+        assert!(doc.contains(SANITIZE_NOTE.trim()), "缺少还原说明");
     }
 }
