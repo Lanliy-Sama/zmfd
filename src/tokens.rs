@@ -102,19 +102,35 @@ impl TokenManager {
     }
 
     /// 账号池里没有任何槽位时，按配置补一个游客槽位。
+    ///
+    /// 游客令牌要先发网络请求，必须在锁外取到再入池，否则一次慢请求会卡住
+    /// 所有对话与面板查询。
     async fn ensure_nonempty(&self, state: &AppState) -> Result<(), GatewayError> {
         if !self.inner.lock().await.accounts.is_empty() {
             return Ok(());
         }
         let cfg = state.config();
-        if cfg.guest_fallback {
-            let mut inner = self.inner.lock().await;
-            ensure_guest_slot(state, &mut inner).await?;
-            return Ok(());
+        if !cfg.guest_fallback {
+            return Err(GatewayError::unavailable(
+                "没有可用的上游账号：请先在面板（/）导入 refresh_token，或开启游客回退",
+            ));
         }
-        Err(GatewayError::unavailable(
-            "没有可用的上游账号：请先在面板（/）导入 refresh_token，或开启游客回退",
-        ))
+        let (access, refresh) = upstream::guest_access(state).await?;
+        let mut inner = self.inner.lock().await;
+        // 锁外期间可能有别的请求已经补建了槽位，先复查。
+        if inner.accounts.is_empty() {
+            let limit = inner.limit;
+            inner.accounts.push(Account {
+                refresh_token: refresh,
+                access_token: access,
+                expires_at: now_ms() + TOKEN_TTL_MS,
+                health: "healthy".to_string(),
+                checked_at: now_ms(),
+                source: "guest",
+                sem: new_sem(limit),
+            });
+        }
+        Ok(())
     }
 
     /// 取该槽位可用的 access_token（必要时刷新），不涉及并发许可。
@@ -410,34 +426,6 @@ async fn refresh_account(
         return Ok((access, rotated));
     }
     Err(last_err)
-}
-
-/// 获取（或复用）游客令牌槽位，返回其下标。
-async fn ensure_guest_slot(state: &AppState, inner: &mut Inner) -> Result<usize, GatewayError> {    let (access, refresh) = upstream::guest_access(state).await?;
-    if let Some(pos) = inner.accounts.iter().position(|a| a.source == "guest") {
-        let acct = &mut inner.accounts[pos];
-        acct.access_token = access;
-        acct.refresh_token = if refresh.is_empty() {
-            acct.refresh_token.clone()
-        } else {
-            refresh
-        };
-        acct.expires_at = now_ms() + TOKEN_TTL_MS;
-        acct.health = "healthy".to_string();
-        acct.checked_at = now_ms();
-        Ok(pos)
-    } else {
-        inner.accounts.push(Account {
-            refresh_token: refresh,
-            access_token: access,
-            expires_at: now_ms() + TOKEN_TTL_MS,
-            health: "healthy".to_string(),
-            checked_at: now_ms(),
-            source: "guest",
-            sem: new_sem(inner.limit),
-        });
-        Ok(inner.accounts.len() - 1)
-    }
 }
 
 /// 把账号池当前 refresh_token 写回配置文件（发生轮换时调用）。

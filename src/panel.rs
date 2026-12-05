@@ -157,11 +157,16 @@ pub async fn api_test(
                 results.push(json!({"slot": i + 1, "ok": ok, "error": msg}));
             }
             if n == 0 {
-                // 无账号：尝试游客通道。
-                match state.tokens.get_access_token(&state).await {
-                    Ok((_t, slot, source)) => {
+                // 无账号：走游客通道验证连通性（acquire_slot 会按配置补建游客槽位）。
+                match state.tokens.acquire_slot(&state).await {
+                    Ok(lease) => {
                         all_ok = true;
-                        results.push(json!({"slot": slot + 1, "ok": true, "source": source, "error": ""}));
+                        results.push(json!({
+                            "slot": lease.slot + 1,
+                            "ok": true,
+                            "source": lease.source,
+                            "error": "",
+                        }));
                     }
                     Err(e) => {
                         all_ok = false;
