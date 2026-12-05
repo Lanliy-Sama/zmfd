@@ -27,6 +27,9 @@ pub struct Account {
     pub source: &'static str,
     /// 该账号的并发闸门：每个账号独立限流，避免同一账号被并发打到风控。
     pub sem: Arc<Semaphore>,
+    /// 该账号的冷却截止时刻（Unix ms）。被上游 429 后进入冷却，
+    /// 冷却期内不再分配新请求，避免一直顶着风控重试、把限制时间越拖越长。
+    pub cooldown_until: u64,
 }
 
 /// 一次请求占用的账号租约：持有该账号的一个并发许可，直到请求结束才释放。
@@ -53,6 +56,10 @@ pub struct TokenManager {
 fn new_sem(limit: usize) -> Arc<Semaphore> {
     Arc::new(Semaphore::new(limit.max(1)))
 }
+
+/// 全账号冷却时，请求最多等待这么久；超过就返回 429 让客户端自己退避，
+/// 避免请求无限挂起。
+const MAX_COOLDOWN_WAIT_MS: u64 = 5_000;
 
 impl TokenManager {
     pub fn new() -> Self {
@@ -93,6 +100,7 @@ impl TokenManager {
                     checked_at: 0,
                     source: "account",
                     sem: new_sem(limit),
+                    cooldown_until: 0,
                 });
             }
         }
@@ -128,6 +136,7 @@ impl TokenManager {
                 checked_at: now_ms(),
                 source: "guest",
                 sem: new_sem(limit),
+                cooldown_until: 0,
             });
         }
         Ok(())
@@ -195,20 +204,61 @@ impl TokenManager {
 
     /// 取一个账号租约：优先选有空闲许可的账号，全部占满时按轮转顺序排队等待。
     /// 上游风控是按账号计频率，因此闸门必须绑定账号，超出该账号上限的请求排队。
+    ///
+    /// 冷却中的账号（刚被 429）不参与分配；若全部账号都在冷却，则等到最早的
+    /// 冷却结束再试，避免顶着风控持续加压。
     pub async fn acquire_slot(&self, state: &AppState) -> Result<SlotLease, GatewayError> {
         self.ensure_nonempty(state).await?;
         let mut excluded: Vec<usize> = Vec::new();
         let mut last_err: Option<GatewayError> = None;
         loop {
+            // 0. 处理冷却：全部账号都在冷却时，等到最早解冻的时刻。
+            let soonest = {
+                let inner = self.inner.lock().await;
+                let now = now_ms();
+                let mut earliest: Option<u64> = None;
+                let mut ready = 0usize;
+                for (i, a) in inner.accounts.iter().enumerate() {
+                    if excluded.contains(&i) {
+                        continue;
+                    }
+                    if a.cooldown_until > now {
+                        earliest = Some(match earliest {
+                            Some(v) => v.min(a.cooldown_until),
+                            None => a.cooldown_until,
+                        });
+                    } else {
+                        ready += 1;
+                    }
+                }
+                if ready == 0 { earliest } else { None }
+            };
+            if let Some(until) = soonest {
+                let wait_ms = until.saturating_sub(now_ms()) + 200;
+                // 全部账号冷却时不能让请求无限挂着：超过上限直接返回限流错误，
+                // 让客户端按自己的退避策略重试。
+                if wait_ms > MAX_COOLDOWN_WAIT_MS {
+                    let secs = wait_ms / 1000;
+                    return Err(GatewayError::rate_limited(format!(
+                        "所有上游账号都在限流冷却中，约 {secs}s 后恢复；请稍后重试"
+                    )));
+                }
+                eprintln!("[zmfd] 账号全部处于限流冷却，等待 {wait_ms}ms 后重试分配");
+                tokio::time::sleep(std::time::Duration::from_millis(wait_ms)).await;
+            }
             // 1. 找空闲槽位（非阻塞）——别的账号排队时不应让本请求白等。
             let picked = {
                 let mut inner = self.inner.lock().await;
                 let len = inner.accounts.len();
+                let now = now_ms();
                 let mut got: Option<(usize, OwnedSemaphorePermit)> = None;
                 for _ in 0..len {
                     let idx = inner.index % len;
                     inner.index += 1;
                     if excluded.contains(&idx) {
+                        continue;
+                    }
+                    if inner.accounts[idx].cooldown_until > now {
                         continue;
                     }
                     if let Ok(p) = inner.accounts[idx].sem.clone().try_acquire_owned() {
@@ -228,11 +278,12 @@ impl TokenManager {
                         if len == 0 {
                             return Err(GatewayError::unavailable("没有可用的上游账号"));
                         }
+                        let now = now_ms();
                         let mut found = None;
                         for _ in 0..len {
                             let idx = inner.index % len;
                             inner.index += 1;
-                            if excluded.contains(&idx) {
+                            if excluded.contains(&idx) || inner.accounts[idx].cooldown_until > now {
                                 continue;
                             }
                             found = Some((idx, inner.accounts[idx].sem.clone()));
@@ -286,6 +337,36 @@ impl TokenManager {
                         }));
                     }
                 }
+            }
+        }
+    }
+
+    /// 记录某账号被上游限流，进入冷却期。
+    ///
+    /// 上游风控是「越撞越久」：429 后继续用同一账号重试，恢复时间会被不断延长。
+    /// 冷却期内该账号不参与分配，请求要么排在其他账号上，要么等冷却结束。
+    pub async fn mark_rate_limited(&self, slot: usize, secs: u64) {
+        let mut inner = self.inner.lock().await;
+        if let Some(a) = inner.accounts.get_mut(slot) {
+            a.cooldown_until = now_ms() + secs.saturating_mul(1_000);
+            a.health = "rate_limited".to_string();
+            a.checked_at = now_ms();
+            eprintln!(
+                "[zmfd] 账号 slot={} 被限流，冷却 {}s",
+                slot + 1,
+                secs
+            );
+        }
+    }
+
+    /// 清除某账号的冷却与限流标记（一次成功请求即可证明已恢复）。
+    pub async fn clear_rate_limit(&self, slot: usize) {
+        let mut inner = self.inner.lock().await;
+        if let Some(a) = inner.accounts.get_mut(slot) {
+            if a.cooldown_until != 0 {
+                a.cooldown_until = 0;
+                a.health = "healthy".to_string();
+                a.checked_at = now_ms();
             }
         }
     }

@@ -111,6 +111,12 @@ pub async fn api_status(
             json!({"slot": slot, "in_use": used, "limit": cap})
         })
         .collect();
+    // 冷却状态来自账号健康度（rate_limited），面板据此能看出是被上游限流了，
+    // 而不是网关卡住。
+    let cooling = accounts
+        .iter()
+        .filter(|a| a.get("health").and_then(|v| v.as_str()) == Some("rate_limited"))
+        .count();
     axum::Json(json!({
         "version": env!("CARGO_PKG_VERSION"),
         "started_at": state.started_at,
@@ -120,6 +126,7 @@ pub async fn api_status(
             "in_use": in_use,
             "available": free_total,
             "slots": slots,
+            "cooling": cooling,
         },
         "upstream": {
             "base_url": cfg.upstream.base_url,

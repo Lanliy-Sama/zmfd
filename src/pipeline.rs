@@ -17,6 +17,12 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
+/// 账号被上游 429 后的冷却秒数。
+///
+/// 上游风控对持续重试会延长限制窗口，冷却期内停止向该账号派发请求，
+/// 让它自然恢复；有多账号时请求会转到其他账号。
+const RATE_LIMIT_COOLDOWN_SECS: u64 = 60;
+
 /// 管线产物事件。协议层负责把事件渲染为各协议的 SSE / JSON。
 #[derive(Debug, Clone)]
 pub enum StreamItem {
@@ -125,12 +131,13 @@ async fn pipeline_inner(
 
     // 1+2. 取账号租约：每个账号独立限流（上游风控按账号计频率），
     //      该账号占满时排队，而不是所有账号被一个全局闸门串成一队。
+    //
+    // 租约持有 Semaphore 许可，随本函数作用域结束才释放（带 Drop 的值不会在
+    // 最后一次使用处提前析构），因此覆盖整个请求生命周期。
     let lease = state.tokens.acquire_slot(state).await?;
     let token = lease.token.clone();
     let slot = lease.slot;
     let source = lease.source;
-    // lease 必须活到请求结束：它持有该账号的一个并发许可，提前 drop 会让
-    // 上游实际并发超过每账号上限，重新触发风控。
     let _lease = lease;
     eprintln!("[zmfd] upstream slot={slot} source={source} model={selected_model} effort={effort}");
 
@@ -218,6 +225,9 @@ async fn pipeline_inner(
 
     // 4. 发起对话流。附件是唯一上下文通道：瞬时 HTTP 400 只重试附件请求，
     //    绝不构造无附件的内联请求。
+    //
+    //    429 不在此重试：立即重试等于把一次限流放大成两次上游请求，正是
+    //    「被风控后越试越久」的原因。限流应向上抛出，由客户端按退避重来。
     let mut resp_slot: Option<reqwest::Response> = None;
     let mut chat_err: Option<GatewayError> = None;
     for attempt in 1..=2 {
@@ -228,20 +238,30 @@ async fn pipeline_inner(
                 break;
             }
             Err(e) => {
+                let rate_limited = e.status == 429;
                 chat_err = Some(e);
-                if attempt < 2 {
-                    eprintln!(
-                        "[zmfd] 附件对话请求失败，继续使用附件重试: {}",
-                        chat_err.as_ref().unwrap().message
-                    );
-                    tokio::time::sleep(Duration::from_millis(500)).await;
+                if rate_limited {
+                    // 被限流的账号立刻进入冷却，避免后续请求轮到它又撞一次，
+                    // 把上游的限流时间越拖越长。
+                    state.tokens.mark_rate_limited(slot, RATE_LIMIT_COOLDOWN_SECS).await;
+                    break;
                 }
+                if attempt == 2 {
+                    break;
+                }
+                eprintln!(
+                    "[zmfd] 附件对话请求失败，继续使用附件重试: {}",
+                    chat_err.as_ref().unwrap().message
+                );
+                tokio::time::sleep(Duration::from_millis(500)).await;
             }
         }
     }
     if let Some(e) = chat_err {
         return Err(e);
     }
+    // 拿到流就说明该账号已恢复：清除可能残留的限流冷却标记。
+    state.tokens.clear_rate_limit(slot).await;
 
     let idle = Duration::from_secs(cfg.upstream.stream_idle_timeout_secs);
     let deadline = Instant::now() + Duration::from_secs(cfg.upstream.total_timeout_secs);
