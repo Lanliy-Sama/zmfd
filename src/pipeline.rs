@@ -158,6 +158,15 @@ async fn pipeline_inner(
     }
     let context_parts = split_by_chars(&doc, cfg.upstream.max_attachment_chars);
     let part_total = context_parts.len();
+    // 可观测性：记录实际投递规模。上游可见窗口约 18-21.5 万字符且丢尾部，
+    // 没有这行日志时无法判断「模型没读到」是截断还是模型自身问题。
+    eprintln!(
+        "[zmfd] 上下文投递: doc_chars={} 分片={} 上限={} 工具定义附件={}",
+        doc.chars().count(),
+        part_total,
+        cfg.upstream.max_attachment_chars,
+        !tools_doc.is_empty() && tools_doc_attached
+    );
     for (index, chunk) in context_parts.into_iter().enumerate() {
         if chunk.trim().is_empty() {
             continue;

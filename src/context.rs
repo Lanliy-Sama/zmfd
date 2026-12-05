@@ -60,13 +60,14 @@ pub fn build_context_document(canon: &CanonRequest, max_chars: usize) -> String 
 }
 
 /// 超长时丢弃尾部：上游只保证前约 21 万字符可见，且被截断的是尾部。
-/// 保留量为上限的 92%，给附件合并后的额外配额损耗留出余量。
+/// 保留量按上限的 96%：配置默认 18 万已在上游窗口内，这里只留少量余量
+/// （省略标记 + 分片包装），不再额外砍掉可用内容。
 fn truncate_tail(doc: &str, max_chars: usize) -> String {
     let chars: Vec<char> = doc.chars().collect();
     if chars.len() <= max_chars {
         return doc.to_string();
     }
-    let keep = max_chars * 92 / 100;
+    let keep = max_chars * 96 / 100;
     let mut out = String::with_capacity(max_chars + 128);
     out.extend(chars[..keep].iter());
     out.push_str("\n\n[……更早的对话历史因长度限制已省略……]\n");
