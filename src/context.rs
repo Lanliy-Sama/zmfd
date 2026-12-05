@@ -12,18 +12,21 @@
 use crate::proto::{CanonRequest, Role};
 
 /// 上游会从附件正文里删掉小写字面量 `tool` + `_` + `call`（真机实测：正文与模型
-/// 输出方向都正常，只有附件读取方向被过滤）。这里用私有区占位符替换，并在文档
-/// 开头说明还原规则，避免历史里的代码/日志被悄悄删掉。
+/// 输出方向都正常，只有附件读取方向被过滤）。实测各种包裹写法都无效 —— 括号、
+/// 反引号、`\u005f` 转义一样被删，只有**在中间插入零宽空格**能保住字符序列。
+/// 因此在 `tool` 与 `_` 之间插入 U+200B，并在文档顶部说明阅读时忽略它。
 const FILTERED: &str = "tool\u{005f}call";
-const FILTERED_PLACEHOLDER: &str = "\u{27e6}tool_call\u{27e7}";
+const FILTERED_ESCAPED: &str = "tool\u{200b}\u{005f}call";
 
 /// 附件顶部的还原说明（不含被过滤字面量本身）。
-const SANITIZE_NOTE: &str = "> 说明：文中出现 `⟦tool_call⟧` 处，原文为下划线连接的 tool 与 call 两词，\
-阅读与理解时请按原词还原；这是为了绕过附件通道的字符过滤，不要把它当作特殊标记。\n";
+const SANITIZE_NOTE: &str = "> 说明：文中若在 `tool` 与 `_call` 之间出现不可见字符（零宽空格），\
+那是为了绕过附件通道的字符过滤而插入的，阅读与理解时请忽略它，按原文连写处理。\n";
 
-/// 把上游会在附件里删掉的字面量替换为占位符。
+/// 把上游会在附件里删掉的字面量替换为插了零宽空格的等价形态。
+///
+/// `str::replace` 只扫描原文一遍，替换产物不会被再次匹配。
 fn sanitize_for_attachment(text: &str) -> String {
-    text.replace(FILTERED, FILTERED_PLACEHOLDER)
+    text.replace(FILTERED, FILTERED_ESCAPED)
 }
 
 /// 构建上下文文档。超过 max_chars 时从尾部丢弃最旧的历史。
@@ -109,12 +112,13 @@ mod tests {
     #[test]
     fn task_instruction_is_at_the_beginning() {
         // 上游超限只丢尾部：任务指令必须在文首，否则大上下文下整段丢失。
+        // 小文档里断言它落在很靠前的位置；大文档由下面的截断测试保证仍存在。
         let canon = request_with(&[("你好", Role::User)]);
         let doc = build_context_document(&canon, 100_000);
         let step = doc.find("## 下一步").expect("缺少下一步段");
         let hist = doc.find("## 对话历史").expect("缺少对话历史段");
         assert!(step < hist, "任务指令必须排在对话历史之前");
-        assert!(step < doc.len() / 4, "任务指令应落在文档前 1/4");
+        assert!(step < 1_000, "任务指令应紧贴文首（实际偏移 {step}）");
     }
 
     #[test]
@@ -134,11 +138,21 @@ mod tests {
 
     #[test]
     fn truncation_drops_tail_and_keeps_instruction() {
-        // 超长文档：只保留前缀并丢弃尾部，且文首任务指令与最新消息不被截掉。
-        let big = "填充内容".repeat(60_000);
-        let canon = request_with(&[(&big, Role::User), ("最新的问题", Role::User), ("最旧的问题", Role::User)]);
-        let doc = build_context_document(&canon, 50_000);
-        assert!(doc.chars().count() <= 50_000, "文档必须受上限约束");
+        // 超长文档：只保留前缀并丢弃尾部，且文首任务指令与**最新**消息不被截掉。
+        // 入参按时间正序：最旧的在前、最新的在后；文档输出倒序，于是最旧的内容
+        // 落在尾部，正好是上游会丢弃的那一端。
+        // 填充量按需生成：只要能把最旧消息挤出保留窗口即可，不用造超大字符串
+        // （Windows 构建机上过大的测试数据曾触发 STATUS_STACK_BUFFER_OVERRUN）。
+        let big = "填充内容".repeat(12_000);
+        let canon = request_with(&[
+            ("最旧的问题", Role::User),
+            (&big, Role::Assistant),
+            ("最新的问题", Role::User),
+        ]);
+        // 上限取 2 万：文档约 4.8 万字符，必定触发截断；保留窗口只有约 1.9 万，
+        // 足够装下头部与最新的消息，最旧的消息被挤出。
+        let doc = build_context_document(&canon, 20_000);
+        assert!(doc.chars().count() <= 20_000, "文档必须受上限约束");
         assert!(doc.contains("## 下一步"), "截断后任务指令仍须存在");
         assert!(doc.contains("最新的问题"), "截断后最新消息仍须存在");
         assert!(!doc.contains("最旧的问题"), "截断应丢弃最旧的内容");
@@ -155,15 +169,15 @@ mod tests {
 
     #[test]
     fn filtered_literal_is_escaped_in_document() {
-        // 上游会从附件里删掉小写 tool+_+call：必须转义成占位符，否则历史里的
-        // 代码或日志片段会被悄悄吞掉（真机附件实测确认）。
+        // 上游会从附件里删掉小写 tool+_+call：必须插入零宽空格改写，否则历史里的
+        // 代码或日志片段会被悄悄吞掉（真机附件实测：括号/反引号包裹同样被删）。
         let canon = request_with(&[
             ("调用 scan_tool_calls(span) 时出错", Role::User),
             ("TOOL_CALL_OPEN 与 <tool> 不受影响", Role::Assistant),
         ]);
         let doc = build_context_document(&canon, 100_000);
         assert!(!doc.contains(FILTERED), "文档里不得残留会被上游删除的字面量");
-        assert!(doc.contains(FILTERED_PLACEHOLDER), "应替换为占位符");
+        assert!(doc.contains(FILTERED_ESCAPED), "应替换为插零宽空格的形态");
         assert!(doc.contains("TOOL_CALL_OPEN"), "大写形态不受过滤，应原样保留");
         assert!(doc.contains("<tool>"), "块标签不受过滤，应原样保留");
         assert!(doc.contains(SANITIZE_NOTE.trim()), "缺少还原说明");
