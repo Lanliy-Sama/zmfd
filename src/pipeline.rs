@@ -131,38 +131,12 @@ async fn pipeline_inner(
     eprintln!("[zmfd] upstream slot={slot} source={source} model={selected_model} effort={effort}");
 
     // 3. 上下文投递（强制附件）：上下文按 max_attachment_chars 分片上传，
-    //    工具定义单独作为后置附件。没有内联模式；上传失败重试附件后返回错误。
+    //    工具定义单独作为**前置**附件。没有内联模式；上传失败重试附件后返回错误。
+    //
+    //    顺序很重要：上游可见窗口约 18 万字符且超出部分从**尾部**丢弃，
+    //    所以工具定义必须排在上下文之前，否则会被最先截掉。
     let ts = now_ms();
     let mut uploaded: Vec<UploadedFile> = Vec::new();
-    let context_parts = split_by_chars(&doc, cfg.upstream.max_attachment_chars);
-    let part_total = context_parts.len();
-    for (index, chunk) in context_parts.into_iter().enumerate() {
-        if chunk.trim().is_empty() {
-            continue;
-        }
-        let part_name = if index == 0 {
-            format!("context-{ts}.md")
-        } else {
-            format!("context-{ts}-part{}.md", index + 1)
-        };
-        // 分片内部写入显式编号与拼接说明：模型只读单个附件时也能知道
-        // 它属于同一份对话历史，避免把后续分片当成另一段独立对话。
-        let body = if part_total > 1 {
-            format!(
-                "<!-- 对话上下文 第 {cur}/{total} 段 -->\n\
-                 > 本文件是同一份对话历史的第 {cur} 段，共 {total} 段。\
-                 请把所有分段按编号 1..{total} 顺序拼接后，再依据文末「下一步」作答；\
-                 不要把某一段单独当作完整历史。\n\n{chunk}",
-                cur = index + 1,
-                total = part_total,
-                chunk = chunk,
-            )
-        } else {
-            chunk
-        };
-        let file = upload_attachment(state, &token, &part_name, body.into_bytes(), 3).await?;
-        uploaded.push(file);
-    }
     let mut tools_doc_attached = true;
     if !tools_doc.is_empty() {
         match upload_attachment(
@@ -181,6 +155,35 @@ async fn pipeline_inner(
                 eprintln!("[zmfd] 上传工具定义文件失败，Schema 随正文携带: {e}");
             }
         }
+    }
+    let context_parts = split_by_chars(&doc, cfg.upstream.max_attachment_chars);
+    let part_total = context_parts.len();
+    for (index, chunk) in context_parts.into_iter().enumerate() {
+        if chunk.trim().is_empty() {
+            continue;
+        }
+        let part_name = if index == 0 {
+            format!("context-{ts}.md")
+        } else {
+            format!("context-{ts}-part{}.md", index + 1)
+        };
+        // 分片内部写入显式编号与拼接说明：模型只读单个附件时也能知道
+        // 它属于同一份对话历史，避免把后续分片当成另一段独立对话。
+        let body = if part_total > 1 {
+            format!(
+                "<!-- 对话上下文 第 {cur}/{total} 段 -->\n\
+                 > 本文件是同一份对话历史的第 {cur} 段，共 {total} 段。\
+                 请把所有分段按编号 1..{total} 顺序拼接后，再依据开头「下一步」作答；\
+                 不要把某一段单独当作完整历史。\n\n{chunk}",
+                cur = index + 1,
+                total = part_total,
+                chunk = chunk,
+            )
+        } else {
+            chunk
+        };
+        let file = upload_attachment(state, &token, &part_name, body.into_bytes(), 3).await?;
+        uploaded.push(file);
     }
 
     let instruction = if tools_doc_attached {
@@ -501,7 +504,7 @@ fn client_closed() -> GatewayError {
 }
 
 /// 消息正文（附件模式）：工具调用格式约定 + 附件清单与阅读顺序引导。
-/// files[0] = 对话上下文，files[1]（如存在）= 工具定义。
+/// 工具定义附件（命名的 tools-*.md）排在最前，其后是对话上下文分片。
 fn build_instruction_with_files(
     files: &[UploadedFile],
     tool_format_rules: &str,
@@ -512,35 +515,40 @@ fn build_instruction_with_files(
         s.push_str("\n\n");
     }
     s.push_str(&format!("本次请求共附带 {} 个文件，请按以下顺序通读：\n", files.len()));
-    let tools_start = files
+    // 上下文分片 = 非 tools-* 的文件，按出现顺序编号。
+    let context_total = files
         .iter()
-        .position(|f| f.file_name.starts_with("tools-"));
-    let context_parts = tools_start.unwrap_or(files.len());
+        .filter(|f| !f.file_name.starts_with("tools-"))
+        .count();
+    let mut context_index = 0usize;
     for (i, f) in files.iter().enumerate() {
-        if i >= context_parts {
+        if f.file_name.starts_with("tools-") {
             s.push_str(&format!(
                 "{}. 《{}》—— 可用工具定义：所有可用工具的名称、说明与入参 Schema\n",
                 i + 1,
                 f.file_name
             ));
-        } else if context_parts > 1 {
+            continue;
+        }
+        context_index += 1;
+        if context_total > 1 {
             s.push_str(&format!(
                 "{}. 《{}》—— 对话上下文第 {} / {} 段：需按顺序拼接后才是完整对话历史\n",
                 i + 1,
                 f.file_name,
-                i + 1,
-                context_parts
+                context_index,
+                context_total
             ));
         } else {
             s.push_str(&format!(
-                "{}. 《{}》—— 对话上下文：本次调用的完整对话历史，文末「下一步」为当前任务\n",
+                "{}. 《{}》—— 对话上下文：本次调用的完整对话历史，开头「下一步」为当前任务\n",
                 i + 1,
                 f.file_name
             ));
         }
     }
     s.push_str(
-        "\n阅读顺序：先按顺序通读所有「对话上下文」文件（若分为多段，需拼接后才是完整历史），明确文末「下一步」的当前任务；再查阅「可用工具定义」文件（如存在）了解每个工具的入参 Schema；然后决定直接作答，或按上述约定输出工具调用块。\n除这些文件外没有其他上下文信息。\n",
+        "\n阅读顺序：先查阅「可用工具定义」文件（如存在）了解每个工具的入参 Schema；再按顺序通读所有「对话上下文」文件（若分为多段，需拼接后才是完整历史），明确开头「下一步」的当前任务；然后决定直接作答，或按上述约定输出工具调用块。\n除这些文件外没有其他上下文信息。\n",
     );
     s
 }

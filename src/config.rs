@@ -67,8 +67,13 @@ impl UpstreamConfig {
             selected_model: "glm-5.3".to_string(),
             delete_conversation: true,
             upload_from: "claw".to_string(),
-            max_context_chars: 200_000,
-            max_attachment_chars: 40_000,
+            // 上游读取窗口实测（2026-12 真机盲测）：单附件约 21.5 万字符后
+            // 从尾部开始丢失；两个附件合计超过 20 万字符也会丢尾。取 18 万
+            // 作为上下文总上限，留出余量。此前 20 万正好压线，超一点就静默丢内容。
+            max_context_chars: 180_000,
+            // 单附件上限远大于 4 万（实测 100 万字符仍可上传），但多附件会
+            // 共享可见配额，所以尽量用少量大附件：默认整份上下文装进一个附件。
+            max_attachment_chars: 180_000,
             stream_idle_timeout_secs: 90,
             total_timeout_secs: 900,
         }
@@ -192,8 +197,10 @@ impl Config {
             self.upstream.max_context_chars = 2_000;
         }
         // 缺失或非法的旧配置会得到 0：必须钳制到安全区间，否则分片会除零。
+        // 上限压到 18 万：上游只保证约 18–20 万字符可见，超出部分从尾部
+        // 静默丢弃（真机盲测），配置再大也不会真的送进模型。
         if self.upstream.max_attachment_chars < 2_000 {
-            self.upstream.max_attachment_chars = 40_000;
+            self.upstream.max_attachment_chars = 180_000;
         }
         if self.upstream.max_attachment_chars > self.upstream.max_context_chars {
             self.upstream.max_attachment_chars = self.upstream.max_context_chars;
