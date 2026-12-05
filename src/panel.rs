@@ -101,17 +101,26 @@ pub async fn api_status(
     }
     let cfg = state.config();
     let accounts = state.tokens.snapshot().await;
-    let sem = state
-        .semaphore
-        .read()
-        .expect("semaphore lock poisoned")
-        .clone();
-    let available = sem.available_permits();
+    // 并发闸门按账号独立：面板展示每账号上限与当前占用，
+    // 而不是一个全局数字（全局数字会让「哪个账号被打满」看不见）。
+    let (limit, free_total, rows) = state.tokens.concurrency_view().await;
+    let in_use: usize = rows.iter().map(|(_, used, _)| *used).sum();
+    let slots: Vec<serde_json::Value> = rows
+        .iter()
+        .map(|(slot, used, cap)| {
+            json!({"slot": slot, "in_use": used, "limit": cap})
+        })
+        .collect();
     axum::Json(json!({
         "version": env!("CARGO_PKG_VERSION"),
         "started_at": state.started_at,
         "accounts": accounts,
-        "concurrency": {"limit": cfg.max_concurrency, "available": available},
+        "concurrency": {
+            "limit": limit,
+            "in_use": in_use,
+            "available": free_total,
+            "slots": slots,
+        },
         "upstream": {
             "base_url": cfg.upstream.base_url,
             "assistant_id": cfg.upstream.assistant_id,

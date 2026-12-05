@@ -12,7 +12,8 @@ use crate::error::GatewayError;
 use crate::state::AppState;
 use crate::upstream;
 use crate::util::now_ms;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore};
+use std::sync::Arc;
 
 #[derive(Debug, Clone)]
 pub struct Account {
@@ -24,15 +25,33 @@ pub struct Account {
     pub checked_at: u64,
     /// account = 用户导入的 refresh_token；guest = 游客令牌。
     pub source: &'static str,
+    /// 该账号的并发闸门：每个账号独立限流，避免同一账号被并发打到风控。
+    pub sem: Arc<Semaphore>,
+}
+
+/// 一次请求占用的账号租约：持有该账号的一个并发许可，直到请求结束才释放。
+/// 上游按账号做频率风控，闸门必须绑定账号而不是全局，否则多账号会被串成一队。
+pub struct SlotLease {
+    pub token: String,
+    pub slot: usize,
+    pub source: &'static str,
+    /// 请求期间必须一直持有；丢弃即释放许可。
+    _permit: OwnedSemaphorePermit,
 }
 
 struct Inner {
     accounts: Vec<Account>,
     index: usize,
+    /// 每账号并发上限（随配置热更）。
+    limit: usize,
 }
 
 pub struct TokenManager {
     inner: Mutex<Inner>,
+}
+
+fn new_sem(limit: usize) -> Arc<Semaphore> {
+    Arc::new(Semaphore::new(limit.max(1)))
 }
 
 impl TokenManager {
@@ -41,13 +60,18 @@ impl TokenManager {
             inner: Mutex::new(Inner {
                 accounts: Vec::new(),
                 index: 0,
+                limit: 1,
             }),
         }
     }
 
     /// 面板保存配置后同步账号池：保留已缓存的 access_token，删除失效槽位。
-    pub async fn sync_accounts(&self, cfg_accounts: &[String]) {
+    pub async fn sync_accounts(&self, cfg_accounts: &[String], limit: usize) {
         let mut inner = self.inner.lock().await;
+        let limit = limit.max(1);
+        // 上限没变时复用原信号量：重建会让在途请求的许可失效，
+        // 导致同一账号的实际并发短时突破上限。
+        let reuse = inner.limit == limit;
         let mut next: Vec<Account> = Vec::new();
         for token in cfg_accounts {
             if let Some(existing) = inner
@@ -55,7 +79,11 @@ impl TokenManager {
                 .iter()
                 .find(|a| a.source == "account" && a.refresh_token == *token)
             {
-                next.push(existing.clone());
+                let mut kept = existing.clone();
+                if !reuse {
+                    kept.sem = new_sem(limit);
+                }
+                next.push(kept);
             } else {
                 next.push(Account {
                     refresh_token: token.clone(),
@@ -64,80 +92,187 @@ impl TokenManager {
                     health: "unknown".to_string(),
                     checked_at: 0,
                     source: "account",
+                    sem: new_sem(limit),
                 });
             }
         }
         inner.accounts = next;
         inner.index = 0;
+        inner.limit = limit;
     }
 
-    /// 按轮转顺序返回一个可用 access_token：(token, 槽位下标, 来源)。
-    pub async fn get_access_token(
-        &self,
-        state: &AppState,
-    ) -> Result<(String, usize, &'static str), GatewayError> {
-        let mut inner = self.inner.lock().await;
-
-        let len = inner.accounts.len();
-        for _ in 0..len {
-            let idx = inner.index % len;
-            inner.index += 1;
-            let cached_ok = {
-                let a = &inner.accounts[idx];
-                !a.access_token.is_empty() && a.expires_at > now_ms() + 10_000
-            };
-            if cached_ok {
-                let a = &inner.accounts[idx];
-                return Ok((a.access_token.clone(), idx, a.source));
-            }
-            match refresh_account(state, &mut inner.accounts[idx]).await {
-                Ok((token, rotated)) => {
-                    let mut rotated_changed = false;
-                    {
-                        let a = &mut inner.accounts[idx];
-                        a.access_token = token.clone();
-                        a.expires_at = now_ms() + TOKEN_TTL_MS;
-                        a.health = "healthy".to_string();
-                        a.checked_at = now_ms();
-                        if a.source == "account" {
-                            if let Some(new_refresh) = rotated {
-                                if !new_refresh.is_empty() && new_refresh != a.refresh_token {
-                                    a.refresh_token = new_refresh;
-                                    rotated_changed = true;
-                                }
-                            }
-                        }
-                    }
-                    if rotated_changed {
-                        persist_accounts(state, &inner.accounts);
-                    }
-                    let src = inner.accounts[idx].source;
-                    return Ok((token, idx, src));
-                }
-                Err(_e) => {
-                    let a = &mut inner.accounts[idx];
-                    a.health = "refresh_failed".to_string();
-                    a.checked_at = now_ms();
-                    continue;
-                }
-            }
+    /// 账号池里没有任何槽位时，按配置补一个游客槽位。
+    async fn ensure_nonempty(&self, state: &AppState) -> Result<(), GatewayError> {
+        if !self.inner.lock().await.accounts.is_empty() {
+            return Ok(());
         }
-
-        // 全部账号不可用：按配置回退游客令牌。
         let cfg = state.config();
         if cfg.guest_fallback {
-            match ensure_guest_slot(state, &mut inner).await {
-                Ok(idx) => {
-                    let acct = &inner.accounts[idx];
-                    return Ok((acct.access_token.clone(), idx, acct.source));
-                }
-                Err(e) => return Err(e),
-            }
+            let mut inner = self.inner.lock().await;
+            ensure_guest_slot(state, &mut inner).await?;
+            return Ok(());
         }
-
         Err(GatewayError::unavailable(
             "没有可用的上游账号：请先在面板（/）导入 refresh_token，或开启游客回退",
         ))
+    }
+
+    /// 取该槽位可用的 access_token（必要时刷新），不涉及并发许可。
+    ///
+    /// 网络刷新绝不能持有全局锁：一次慢刷新会让所有对话请求与面板查询
+    /// 全部卡住。这里只把账号快照取出（锁内），刷新在锁外完成，再回写。
+    async fn token_for_slot(
+        &self,
+        state: &AppState,
+        idx: usize,
+    ) -> Result<(String, &'static str), GatewayError> {
+        let snapshot = {
+            let inner = self.inner.lock().await;
+            let Some(a) = inner.accounts.get(idx) else {
+                return Err(GatewayError::unavailable("账号槽位已不存在"));
+            };
+            if !a.access_token.is_empty() && a.expires_at > now_ms() + 10_000 {
+                return Ok((a.access_token.clone(), a.source));
+            }
+            a.clone()
+        };
+
+        let mut account = snapshot;
+        match refresh_account(state, &mut account).await {
+            Ok((token, rotated)) => {
+                let mut inner = self.inner.lock().await;
+                if idx >= inner.accounts.len() {
+                    return Err(GatewayError::unavailable("账号槽位已不存在"));
+                }
+                let mut rotated_changed = false;
+                {
+                    let a = &mut inner.accounts[idx];
+                    a.access_token = token.clone();
+                    a.expires_at = now_ms() + TOKEN_TTL_MS;
+                    a.health = "healthy".to_string();
+                    a.checked_at = now_ms();
+                    if a.source == "account" {
+                        if let Some(new_refresh) = rotated {
+                            if !new_refresh.is_empty() && new_refresh != a.refresh_token {
+                                a.refresh_token = new_refresh;
+                                rotated_changed = true;
+                            }
+                        }
+                    }
+                }
+                let src = inner.accounts[idx].source;
+                if rotated_changed {
+                    persist_accounts(state, &inner.accounts);
+                }
+                Ok((token, src))
+            }
+            Err(e) => {
+                let mut inner = self.inner.lock().await;
+                if let Some(a) = inner.accounts.get_mut(idx) {
+                    a.health = "refresh_failed".to_string();
+                    a.checked_at = now_ms();
+                }
+                Err(e)
+            }
+        }
+    }
+
+    /// 取一个账号租约：优先选有空闲许可的账号，全部占满时按轮转顺序排队等待。
+    /// 上游风控是按账号计频率，因此闸门必须绑定账号，超出该账号上限的请求排队。
+    pub async fn acquire_slot(&self, state: &AppState) -> Result<SlotLease, GatewayError> {
+        self.ensure_nonempty(state).await?;
+        let mut excluded: Vec<usize> = Vec::new();
+        let mut last_err: Option<GatewayError> = None;
+        loop {
+            // 1. 找空闲槽位（非阻塞）——别的账号排队时不应让本请求白等。
+            let picked = {
+                let mut inner = self.inner.lock().await;
+                let len = inner.accounts.len();
+                let mut got: Option<(usize, OwnedSemaphorePermit)> = None;
+                for _ in 0..len {
+                    let idx = inner.index % len;
+                    inner.index += 1;
+                    if excluded.contains(&idx) {
+                        continue;
+                    }
+                    if let Ok(p) = inner.accounts[idx].sem.clone().try_acquire_owned() {
+                        got = Some((idx, p));
+                        break;
+                    }
+                }
+                got
+            };
+            let (idx, permit) = match picked {
+                Some(v) => v,
+                None => {
+                    // 2. 所有可试账号都满：按轮转挑一个排队等待。
+                    let wait = {
+                        let mut inner = self.inner.lock().await;
+                        let len = inner.accounts.len();
+                        if len == 0 {
+                            return Err(GatewayError::unavailable("没有可用的上游账号"));
+                        }
+                        let mut found = None;
+                        for _ in 0..len {
+                            let idx = inner.index % len;
+                            inner.index += 1;
+                            if excluded.contains(&idx) {
+                                continue;
+                            }
+                            found = Some((idx, inner.accounts[idx].sem.clone()));
+                            break;
+                        }
+                        found
+                    };
+                    let Some((idx, sem)) = wait else {
+                        return Err(last_err.unwrap_or_else(|| {
+                            GatewayError::unavailable("所有上游账号都不可用")
+                        }));
+                    };
+                    let permit = sem
+                        .acquire_owned()
+                        .await
+                        .map_err(|_| GatewayError::upstream("账号并发闸门已关闭"))?;
+                    (idx, permit)
+                }
+            };
+            match self.token_for_slot(state, idx).await {
+                Ok((token, source)) => {
+                    return Ok(SlotLease {
+                        token,
+                        slot: idx,
+                        source,
+                        _permit: permit,
+                    })
+                }
+                Err(e) => {
+                    // 该账号令牌不可用：释放许可，换下一个账号。
+                    drop(permit);
+                    excluded.push(idx);
+                    last_err = Some(e);
+                    let total = self.inner.lock().await.accounts.len();
+                    if excluded.len() >= total {
+                        return Err(last_err.unwrap_or_else(|| {
+                            GatewayError::unavailable("所有上游账号都不可用")
+                        }));
+                    }
+                }
+            }
+        }
+    }
+
+    /// 各账号并发占用视图：(每账号上限, 总空闲许可, [(槽位, 使用中, 上限)])。
+    pub async fn concurrency_view(&self) -> (usize, usize, Vec<(usize, usize, usize)>) {
+        let inner = self.inner.lock().await;
+        let mut rows = Vec::new();
+        let mut free_total = 0usize;
+        for (i, a) in inner.accounts.iter().enumerate() {
+            let cap = inner.limit;
+            let free = a.sem.available_permits();
+            free_total += free;
+            rows.push((i + 1, cap.saturating_sub(free), cap));
+        }
+        (inner.limit, free_total, rows)
     }
 
     /// 立即刷新指定槽位（面板测试用）。返回 (是否成功, 错误信息)。
@@ -278,8 +413,7 @@ async fn refresh_account(
 }
 
 /// 获取（或复用）游客令牌槽位，返回其下标。
-async fn ensure_guest_slot(state: &AppState, inner: &mut Inner) -> Result<usize, GatewayError> {
-    let (access, refresh) = upstream::guest_access(state).await?;
+async fn ensure_guest_slot(state: &AppState, inner: &mut Inner) -> Result<usize, GatewayError> {    let (access, refresh) = upstream::guest_access(state).await?;
     if let Some(pos) = inner.accounts.iter().position(|a| a.source == "guest") {
         let acct = &mut inner.accounts[pos];
         acct.access_token = access;
@@ -300,6 +434,7 @@ async fn ensure_guest_slot(state: &AppState, inner: &mut Inner) -> Result<usize,
             health: "healthy".to_string(),
             checked_at: now_ms(),
             source: "guest",
+            sem: new_sem(inner.limit),
         });
         Ok(inner.accounts.len() - 1)
     }
@@ -326,4 +461,43 @@ pub fn mask_token(token: &str) -> String {
     let head: String = chars[..4].iter().collect();
     let tail: String = chars[chars.len() - 4..].iter().collect();
     format!("{head}****{tail}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 指定上限下该信号量的占用数。
+    fn sem_used(sem: &Arc<Semaphore>, limit: usize) -> usize {
+        limit.saturating_sub(sem.available_permits())
+    }
+
+    #[test]
+    fn each_account_has_its_own_gate() {
+        // 每账号独立信号量：一个账号被打满不应占用另一个账号的额度。
+        let a = new_sem(3);
+        let b = new_sem(3);
+        let p1 = a.clone().try_acquire_owned().expect("a1");
+        let p2 = a.clone().try_acquire_owned().expect("a2");
+        let p3 = a.clone().try_acquire_owned().expect("a3");
+        assert!(a.clone().try_acquire_owned().is_err(), "同一账号第 4 个应被拒绝");
+        assert_eq!(sem_used(&a, 3), 3);
+        assert_eq!(sem_used(&b, 3), 0, "另一个账号不应被占用");
+        let pb = b.clone().try_acquire_owned().expect("b1");
+        assert_eq!(sem_used(&b, 3), 1);
+        drop((p1, p2, p3, pb));
+        assert_eq!(sem_used(&a, 3), 0, "丢弃租约应释放许可");
+        assert_eq!(sem_used(&b, 3), 0);
+    }
+
+    #[test]
+    fn limit_is_clamped_to_at_least_one() {
+        // 上限为 0 会让闸门永远拿不到许可、所有请求永久排队；
+        // new_sem 必须钳制到 1。
+        let sem = new_sem(0);
+        assert_eq!(sem.available_permits(), 1);
+        let p = sem.clone().try_acquire_owned().expect("至少应有一个许可");
+        drop(p);
+        assert_eq!(sem.available_permits(), 1);
+    }
 }

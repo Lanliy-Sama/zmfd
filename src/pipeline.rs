@@ -123,11 +123,15 @@ async fn pipeline_inner(
         canon.effort.clone()
     };
 
-    // 1. 上游并发闸门（超限排队）。
-    let _permit = state.acquire().await?;
-
-    // 2. 取访问令牌（账号池轮转 / 游客回退）。
-    let (token, slot, source) = state.tokens.get_access_token(state).await?;
+    // 1+2. 取账号租约：每个账号独立限流（上游风控按账号计频率），
+    //      该账号占满时排队，而不是所有账号被一个全局闸门串成一队。
+    let lease = state.tokens.acquire_slot(state).await?;
+    let token = lease.token.clone();
+    let slot = lease.slot;
+    let source = lease.source;
+    // lease 必须活到请求结束：它持有该账号的一个并发许可，提前 drop 会让
+    // 上游实际并发超过每账号上限，重新触发风控。
+    let _lease = lease;
     eprintln!("[zmfd] upstream slot={slot} source={source} model={selected_model} effort={effort}");
 
     // 3. 上下文投递（强制附件）：上下文按 max_attachment_chars 分片上传，
