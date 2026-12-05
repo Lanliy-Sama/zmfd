@@ -11,7 +11,7 @@ pub const DEFAULT_BASE_URL: &str = "https://agentmore.chatglm.cn";
 /// 并发硬上限：上游对并发敏感，最高 3。
 pub const MAX_CONCURRENCY_CAP: usize = 3;
 
-#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct UpstreamConfig {
     /// 上游站点基址（不带末尾斜杠）。
@@ -43,6 +43,15 @@ pub struct UpstreamConfig {
     pub stream_idle_timeout_secs: u64,
     /// 单次请求总时长上限秒数。
     pub total_timeout_secs: u64,
+}
+
+impl Default for UpstreamConfig {
+    /// 与 with_defaults 保持一致：`#[serde(default)]` 会用它填充旧配置里
+    /// 缺失的字段，若两者不一致（例如 delete_conversation 默认 false），
+    /// 老配置文件里的自动删除会静默失效。
+    fn default() -> Self {
+        UpstreamConfig::with_defaults()
+    }
 }
 
 impl UpstreamConfig {

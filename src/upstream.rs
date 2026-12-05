@@ -295,24 +295,47 @@ pub async fn chat_stream(
 }
 
 /// 删除上游会话（best-effort，失败不影响主流程）。
+///
+/// 参数形态必须是 JSON 请求体 `{"conversation_ids":[...]}`：实测同一个接口用
+/// 查询参数 `conversation_ids=<id>`（单值或 `conversation_ids[]=`）都返回
+/// 400 invalid param，会话原样留在侧边栏（v2 列表）里，这是「自动删除无效」
+/// 的直接原因。
 pub async fn delete_conversation(state: &AppState, token: &str, conversation_id: &str) {
-    if conversation_id.trim().is_empty() {
+    let conversation_id = conversation_id.trim();
+    if conversation_id.is_empty() {
         return;
     }
     let cfg = state.config();
     let base = cfg.upstream.base_url.clone();
     let url = format!("{base}/chatglm/agent-api/conversation/delete");
     let headers = headers_for(state, false, true, Some(token));
+    let body = serde_json::json!({ "conversation_ids": [conversation_id] });
     let client = state.http();
     let result = client
         .delete(&url)
         .headers(headers)
-        .query(&[("conversation_ids", conversation_id)])
+        .json(&body)
         .timeout(Duration::from_secs(30))
         .send()
         .await;
-    if let Err(e) = result {
-        eprintln!("[zmfd] 清理上游会话 {conversation_id} 失败（忽略）: {e}");
+    match result {
+        Err(e) => eprintln!("[zmfd] 清理上游会话 {conversation_id} 失败（忽略）: {e}"),
+        Ok(resp) => {
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            // 只看网络错误会漏掉「上游 400 拒绝删除」：会话会一直留在列表里。
+            let ok = status.is_success()
+                && serde_json::from_str::<Value>(&text)
+                    .ok()
+                    .map(|v| json_truthy(&v["status"]))
+                    .unwrap_or(false);
+            if !ok {
+                eprintln!(
+                    "[zmfd] 清理上游会话 {conversation_id} 被拒绝: HTTP {status} {}",
+                    text.trim().chars().take(200).collect::<String>()
+                );
+            }
+        }
     }
 }
 

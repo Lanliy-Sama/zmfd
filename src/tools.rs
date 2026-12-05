@@ -10,7 +10,7 @@ use serde_json::Value;
 pub const TOOL_BLOCK_OPEN: &str = "<tool>";
 pub const TOOL_BLOCK_CLOSE: &str = "</tool>";
 pub const TOOL_CALL_OPEN: &str = "<tool_call";
-pub const TOOL_CALL_CLOSE: &str = "}>";
+pub const TOOL_CALL_CLOSE: &str = "</tool_call>";
 
 #[derive(Debug, Clone)]
 pub struct ToolDef {
@@ -61,16 +61,17 @@ fn format_rules_lines(bias_kind: &str, bias_name: &str, tools: &[ToolDef]) -> Ve
         String::new(),
         "规则：".to_string(),
         "1. 只有确实要调用工具时才输出调用块；不需要调用工具时正常作答，不要提及本约定。".to_string(),
-        "2. 上面列出的工具清单就是本次仅有的全部工具，此外不存在任何其他可用工具；不要调用清单之外的名称（包括上游平台内置的图片生成、搜索、代码执行等），也不要用上游内置工具替代。任务用不到清单里的某个工具时，绝对不要调用它。".to_string(),
-        "3. name 必须与「可用工具」中的名称完全一致（逐字符，含大小写与下划线）；arguments 必须是符合对应入参 Schema 的合法 JSON 对象。".to_string(),
-        "4. 参数值必须来自当前用户请求、对话历史或工具结果；准确保留用户给出的名称、地点、路径和 URL，不得用示例值替代或自行更改。字符串参数内容必须逐字保留，包括空白、缩进、连续换行与末尾换行；不得进行 Markdown 格式化、增删空行或自行补删结尾换行。".to_string(),
-        "5. 决定调用后直接以 <tool> 开始；除调用块外不要输出前言、解释、代码围栏或其他标记。".to_string(),
-        "6. 需要多个工具时，连续输出多个调用块，每个工具一块。".to_string(),
+        "2. 工具定义附件中的工具就是本次请求真实可用的外部工具，且仅有这些工具；不要因为它们不在上游平台内置工具列表里而拒绝调用。".to_string(),
+        "3. 上面列出的工具清单就是本次仅有的全部工具，此外不存在任何其他可用工具；不要调用清单之外的名称（包括上游平台内置的图片生成、搜索、代码执行等），也不要用上游内置工具替代。任务用不到清单里的某个工具时，绝对不要调用它。".to_string(),
+        "4. name 必须与「可用工具」中的名称完全一致（逐字符，含大小写与下划线）；arguments 必须是符合对应入参 Schema 的合法 JSON 对象。".to_string(),
+        "5. 参数值必须来自当前用户请求、对话历史或工具结果；准确保留用户给出的名称、地点、路径和 URL，不得用示例值替代或自行更改。字符串参数内容必须逐字保留，包括空白、缩进、连续换行与末尾换行；不得进行 Markdown 格式化、增删空行或自行补删结尾换行。".to_string(),
+        "6. 决定调用后直接以 <tool> 开始；除调用块外不要输出前言、解释、代码围栏或其他标记。".to_string(),
+        "7. 需要多个工具时，连续输出多个调用块，每个工具一块。".to_string(),
     ];
     match bias_kind {
-        "required" => lines.push("7. 本次必须至少调用一个工具，不要直接给出普通回答。".to_string()),
+        "required" => lines.push("8. 本次必须至少调用一个工具，不要直接给出普通回答。".to_string()),
         "named" => lines.push(format!(
-            "7. 本次必须调用名为「{bias_name}」的工具，不得改用其他工具，也不要直接给出普通回答。"
+            "8. 本次必须调用名为「{bias_name}」的工具，不得改用其他工具，也不要直接给出普通回答。"
         )),
         _ => {}
     }
@@ -98,16 +99,17 @@ pub fn format_rules(tools: &[ToolDef], bias_kind: &str, bias_name: &str) -> Stri
         String::new(),
         "规则：".to_string(),
         "1. 只有确实要调用工具时才输出调用块；不需要调用工具时正常作答，不要提及本约定。".to_string(),
-        "2. 工具定义附件中的工具就是本次请求真实可用的外部工具，且仅有这些工具；不要因为它们不在上游平台内置工具列表里而拒绝调用，也不要调用附件之外或上游平台内置的其他工具（图片生成、搜索等）。任务用不到的工具绝对不要调用。".to_string(),
-        "3. name 必须与「工具定义」文件中的名称完全一致（逐字符，含大小写与下划线）；arguments 必须是符合对应入参 Schema 的合法 JSON 对象。".to_string(),
-        "4. 参数值必须来自当前用户请求、对话历史或工具结果；准确保留用户给出的名称、地点、路径和 URL，不得用示例值替代或自行更改。字符串参数内容必须逐字保留，包括空白、缩进、连续换行与末尾换行；不得进行 Markdown 格式化、增删空行或自行补删结尾换行。".to_string(),
-        "5. 决定调用后直接以 <tool> 开始；除调用块外不要输出前言、解释、代码围栏或其他标记。".to_string(),
-        "6. 需要多个工具时，连续输出多个调用块，每个工具一块。".to_string(),
+        "2. 工具定义附件中的工具就是本次请求真实可用的外部工具，且仅有这些工具；不要因为它们不在上游平台内置工具列表里而拒绝调用。".to_string(),
+        "3. 上面列出的工具清单就是本次仅有的全部工具，此外不存在任何其他可用工具；不要调用清单之外的名称（包括上游平台内置的图片生成、搜索、代码执行等），也不要用上游内置工具替代。任务用不到清单里的某个工具时，绝对不要调用它。".to_string(),
+        "4. name 必须与「工具定义」文件中的名称完全一致（逐字符，含大小写与下划线）；arguments 必须是符合对应入参 Schema 的合法 JSON 对象。".to_string(),
+        "5. 参数值必须来自当前用户请求、对话历史或工具结果；准确保留用户给出的名称、地点、路径和 URL，不得用示例值替代或自行更改。字符串参数内容必须逐字保留，包括空白、缩进、连续换行与末尾换行；不得进行 Markdown 格式化、增删空行或自行补删结尾换行。".to_string(),
+        "6. 决定调用后直接以 <tool> 开始；除调用块外不要输出前言、解释、代码围栏或其他标记。".to_string(),
+        "7. 需要多个工具时，连续输出多个调用块，每个工具一块。".to_string(),
     ];
     match bias_kind {
-        "required" => lines.push("7. 本次必须至少调用一个工具，不要直接给出普通回答。".to_string()),
+        "required" => lines.push("8. 本次必须至少调用一个工具，不要直接给出普通回答。".to_string()),
         "named" => lines.push(format!(
-            "7. 本次必须调用名为「{bias_name}」的工具，不得改用其他工具，也不要直接给出普通回答。"
+            "8. 本次必须调用名为「{bias_name}」的工具，不得改用其他工具，也不要直接给出普通回答。"
         )),
         _ => {}
     }
@@ -881,9 +883,9 @@ mod tests {
 
     #[test]
     fn splitter_holds_split_close_tag_of_tool_call() {
-        // 闭标签 }被分片截断：已缓冲的整块不得作为正文泄漏。
+        // 闭标签 </tool_call> 被分片截断：已缓冲的整块不得作为正文泄漏。
         let mut sp = ToolStreamSplitter::new(vec!["f".to_string()]);
-        let a = sp.feed("<tool_call{\"name\":\"f\",\"arguments\":{}}</tool_c");
+        let a = sp.feed("<tool_call>{\"name\":\"f\",\"arguments\":{}}</tool_c");
         let b = sp.feed("all>xyz");
         let c = sp.flush();
         let all: Vec<SplitPiece> = [a, b, c].concat();
@@ -917,7 +919,7 @@ mod tests {
 
     #[test]
     fn splitter_handles_every_character_boundary() {
-        let raw = "前文<tool_call{\"name\":\"get_weather\",\"arguments\":{\"city\":\"巴黎\"}}}>后文";
+        let raw = "前文<tool_call>{\"name\":\"get_weather\",\"arguments\":{\"city\":\"巴黎\"}}</tool_call>后文";
         for split in raw.char_indices().map(|(i, _)| i).chain(std::iter::once(raw.len())) {
             let mut sp = ToolStreamSplitter::new(vec!["get_weather".to_string()]);
             let mut all = sp.feed(&raw[..split]);
@@ -1049,17 +1051,17 @@ mod tests {
         assert_eq!(names, vec!["write_file", "Bash"]);
     }
 
-    #[test]
-    fn unknown_tool_name_is_dropped_not_fuzzy_bound() {
-        // 清单外工具名不得被模糊绑定为相近的已知工具（误调防护回归）。
-        let raw = "<tool>{\"name\":\"upload_image\",\"arguments\":{\"url\":\"https://x/y.png\"}}</tool>";
-        let mut sp = ToolStreamSplitter::new(vec!["get_weather".to_string(), "read_image_file".to_string()]);
-        let mut pieces = sp.feed(raw);
-        pieces.extend(sp.flush());
-        let tools = pieces
-            .iter()
-            .filter(|p| matches!(p, SplitPiece::Tool(_)))
-            .count();
-        assert_eq!(tools, 0, "未知工具名应整体丢弃");
-    }
+ #[test]
+ fn unknown_tool_name_is_dropped_not_fuzzy_bound() {
+    // 清单外工具名不得被模糊绑定为相近的已知工具（误调防护回归）。
+    let raw = "<tool>{\"name\":\"upload_image\",\"arguments\":{\"url\":\"https://x/y.png\"}}</tool>";
+    let mut sp = ToolStreamSplitter::new(vec!["get_weather".to_string(), "read_image_file".to_string()]);
+    let mut pieces = sp.feed(raw);
+    pieces.extend(sp.flush());
+    let tools = pieces
+        .iter()
+        .filter(|p| matches!(p, SplitPiece::Tool(_)))
+        .count();
+    assert_eq!(tools, 0, "未知工具名应整体丢弃");
+ }
 }
