@@ -254,6 +254,19 @@ impl TokenManager {
             };
             match self.token_for_slot(state, idx).await {
                 Ok((token, source)) => {
+                    // 观测：闸门是否真的在生效。取到许可时打印该账号占用/上限，
+                    // 没有这行日志无法区分「排队中」和「闸门失效」。
+                    let (used, cap) = {
+                        let inner = self.inner.lock().await;
+                        match inner.accounts.get(idx) {
+                            Some(a) => (
+                                inner.limit.saturating_sub(a.sem.available_permits()),
+                                inner.limit,
+                            ),
+                            None => (0, inner.limit),
+                        }
+                    };
+                    eprintln!("[zmfd] 账号并发 slot={} {used}/{cap}", idx + 1);
                     return Ok(SlotLease {
                         token,
                         slot: idx,
