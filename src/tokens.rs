@@ -212,7 +212,9 @@ impl TokenManager {
         let mut excluded: Vec<usize> = Vec::new();
         let mut last_err: Option<GatewayError> = None;
         loop {
-            // 0. 处理冷却：全部账号都在冷却时，等到最早解冻的时刻。
+            // 0. 处理冷却：若有账号在冷却且没有可用账号，等到最早解冻的时刻。
+            //    注意不能只在「全部冷却」时才等：部分冷却 + 其余占满时，
+            //    直接进排队分支会因为跳过冷却账号而立刻报「全部不可用」。
             let soonest = {
                 let inner = self.inner.lock().await;
                 let now = now_ms();
@@ -227,7 +229,7 @@ impl TokenManager {
                             Some(v) => v.min(a.cooldown_until),
                             None => a.cooldown_until,
                         });
-                    } else {
+                    } else if a.sem.available_permits() > 0 {
                         ready += 1;
                     }
                 }
