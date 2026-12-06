@@ -323,13 +323,13 @@ pub async fn delete_conversation(state: &AppState, token: &str, conversation_id:
         Ok(resp) => {
             let status = resp.status();
             let text = resp.text().await.unwrap_or_default();
-            // 只看网络错误会漏掉「上游 400 拒绝删除」：会话会一直留在列表里。
-            let ok = status.is_success()
-                && serde_json::from_str::<Value>(&text)
-                    .ok()
-                    .map(|v| json_truthy(&v["status"]))
-                    .unwrap_or(false);
-            if !ok {
+            // 成功判定必须与 check_business_ok 一致：status 为 0 或 200（数字/字符串）
+            // 都算成功。用 json_truthy 会把 0 判成 false，导致成功的删除被误报为被拒绝。
+            let body_ok = serde_json::from_str::<Value>(&text)
+                .ok()
+                .map(|v| check_business_ok(&v, "删除会话").is_ok())
+                .unwrap_or(false);
+            if !status.is_success() || !body_ok {
                 eprintln!(
                     "[zmfd] 清理上游会话 {conversation_id} 被拒绝: HTTP {status} {}",
                     text.trim().chars().take(200).collect::<String>()
@@ -726,6 +726,36 @@ pub fn status_reason(status: &str) -> Option<(bool, &'static str)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn delete_success_statuses_are_accepted() {
+        // 回归：删除接口成功响应是 {"status":0,"message":"success"}，
+        // 曾用 json_truthy 判定（0 视为 false），把成功误报成「被拒绝」。
+        for body in [
+            r#"{"status":0,"message":"success","result":null}"#,
+            r#"{"status":200,"message":"success"}"#,
+            r#"{"status":"0"}"#,
+            r#"{"status":"success"}"#,
+            r#"{"message":"no status field"}"#,
+        ] {
+            let v: Value = serde_json::from_str(body).expect("json");
+            assert!(
+                check_business_ok(&v, "删除会话").is_ok(),
+                "应判定为成功: {body}"
+            );
+        }
+        // 真正的失败必须仍然被抓出来。
+        for body in [
+            r#"{"status":400,"message":"invalid param"}"#,
+            r#"{"status":-1001,"message":"积分不足"}"#,
+        ] {
+            let v: Value = serde_json::from_str(body).expect("json");
+            assert!(
+                check_business_ok(&v, "删除会话").is_err(),
+                "应判定为失败: {body}"
+            );
+        }
+    }
 
     #[test]
     fn normal_chat_body_maps_effort_to_official_fields() {
