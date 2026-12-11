@@ -19,8 +19,9 @@ const FILTERED: &str = "tool\u{005f}call";
 const FILTERED_ESCAPED: &str = "tool\u{200b}\u{005f}call";
 
 /// 附件顶部的还原说明（不含被过滤字面量本身）。
-const SANITIZE_NOTE: &str = "> 说明：文中若在 `tool` 与 `_call` 之间出现不可见字符（零宽空格），\
-那是为了绕过附件通道的字符过滤而插入的，阅读与理解时请忽略它，按原文连写处理。\n";
+const SANITIZE_NOTE: &str = "> Note: if an invisible character (zero-width space) appears between `tool` and `_call`, \
+it was inserted to work around a character filter on the attachment channel. Ignore it while reading and treat \
+the two words as written continuously in the original.\n";
 
 /// 把上游会在附件里删掉的字面量替换为插了零宽空格的等价形态。
 ///
@@ -34,19 +35,18 @@ pub fn build_context_document(canon: &CanonRequest, max_chars: usize) -> String 
     // 「下一步」在前：上游超限只丢尾部，把任务指令放在文首才不会被截掉。
     // 此前把它放在文末并做「保头保尾」截断，大上下文下任务指令整段丢失。
     let mut doc = String::new();
-    doc.push_str("# 对话上下文\n\n");
-    doc.push_str("> 本文件是一次 API 调用传入的完整对话历史（可能包含多轮）。请通读全部内容。\n");
-    doc.push_str("> 文末为对话历史，按时间倒序排列：越靠前的段落越新。\n\n");
+    doc.push_str("# Conversation context\n\n");
+    doc.push_str("> This file is the complete conversation history passed to a single API call (possibly multi-turn). Read all of it.\n");
+    doc.push_str("> The history below is in reverse chronological order: earlier sections are more recent.\n\n");
     doc.push_str(SANITIZE_NOTE);
     doc.push('\n');
-    doc.push_str("## 下一步\n");
-    doc.push_str("请基于以下对话历史，以 assistant 身份生成下一条回复：\n");
-    doc.push_str("1. 直接输出回复内容本身，不要复述历史，不要解释本文件的机制。\n");
-    doc.push_str("2. 最新的一条消息是 [user] 时，回复该消息；是 [tool 结果] 时，基于结果继续。\n");
-    doc.push_str("3. 若消息正文中有 [TOOL USE INSTRUCTIONS] 且本次确实需要调用工具，按其约定的 <tool> 块格式输出；否则正常作答。\n");
-    // 注意：这里的「本文件的机制」等说明本身不含被过滤字面量，无需转义。
+    doc.push_str("## Next step\n");
+    doc.push_str("Based on the conversation history below, produce the next reply as the assistant:\n");
+    doc.push_str("1. Output the reply itself. Do not restate the history and do not explain how this file works.\n");
+    doc.push_str("2. If the most recent message is from [user], answer it; if it is a [tool result], continue from that result.\n");
+    doc.push_str("3. If the message body contains [TOOL USE INSTRUCTIONS] and a tool call is genuinely needed, emit call blocks in the specified <tool> format; otherwise answer normally.\n");
     doc.push_str("\n---\n\n");
-    doc.push_str("## 对话历史（新 → 旧）\n\n");
+    doc.push_str("## Conversation history (newest → oldest)\n\n");
 
     // 历史倒序：最近的轮次紧跟在任务指令之后，确保落在可见窗口内。
     for msg in canon.messages.iter().rev() {
@@ -55,19 +55,29 @@ pub fn build_context_document(canon: &CanonRequest, max_chars: usize) -> String 
             Role::User => "[user]".to_string(),
             Role::Assistant => "[assistant]".to_string(),
             Role::Tool => format!(
-                "[tool 结果 call_id={} name={}]",
+                "[tool result call_id={} name={}]",
                 msg.tool_call_id, msg.name
             ),
         };
         let mut body = String::new();
         body.push_str(&msg.content);
+        // 历史里的多媒体附件无法随上下文文档一起传递（文档只承载文本），
+        // 但要留下占位说明，否则模型会以为那条消息本来就没有附件。
+        if !msg.attachments.is_empty() {
+            if !body.is_empty() {
+                body.push('\n');
+            }
+            for att in &msg.attachments {
+                body.push_str(&format!("[attached media: {} ({})]\n", att.file_name, att.mime));
+            }
+        }
         if msg.role == Role::Assistant && !msg.tool_calls.is_empty() {
             if !body.is_empty() {
                 body.push('\n');
             }
             for call in &msg.tool_calls {
                 body.push_str(&format!(
-                    "> 调用工具 {name} (call_id={id}) 入参: {args}\n",
+                    "> called tool {name} (call_id={id}) with arguments: {args}\n",
                     name = call.name,
                     id = call.id,
                     args = call.arguments
@@ -92,7 +102,7 @@ fn truncate_tail(doc: &str, max_chars: usize) -> String {
     let keep = max_chars * 96 / 100;
     let mut out = String::with_capacity(max_chars + 128);
     out.extend(chars[..keep].iter());
-    out.push_str("\n\n[……更早的对话历史因长度限制已省略……]\n");
+    out.push_str("\n\n[…… earlier conversation history omitted due to length limits ……]\n");
     out
 }
 
@@ -115,8 +125,8 @@ mod tests {
         // 小文档里断言它落在很靠前的位置；大文档由下面的截断测试保证仍存在。
         let canon = request_with(&[("你好", Role::User)]);
         let doc = build_context_document(&canon, 100_000);
-        let step = doc.find("## 下一步").expect("缺少下一步段");
-        let hist = doc.find("## 对话历史").expect("缺少对话历史段");
+        let step = doc.find("## Next step").expect("缺少 Next step 段");
+        let hist = doc.find("## Conversation history").expect("缺少历史段");
         assert!(step < hist, "任务指令必须排在对话历史之前");
         assert!(step < 1_000, "任务指令应紧贴文首（实际偏移 {step}）");
     }
@@ -153,17 +163,20 @@ mod tests {
         // 足够装下头部与最新的消息，最旧的消息被挤出。
         let doc = build_context_document(&canon, 20_000);
         assert!(doc.chars().count() <= 20_000, "文档必须受上限约束");
-        assert!(doc.contains("## 下一步"), "截断后任务指令仍须存在");
+        assert!(doc.contains("## Next step"), "截断后任务指令仍须存在");
         assert!(doc.contains("最新的问题"), "截断后最新消息仍须存在");
         assert!(!doc.contains("最旧的问题"), "截断应丢弃最旧的内容");
-        assert!(doc.contains("更早的对话历史因长度限制已省略"), "缺少省略标记");
+        assert!(
+            doc.contains("earlier conversation history omitted due to length limits"),
+            "缺少省略标记"
+        );
     }
 
     #[test]
     fn short_context_is_not_truncated() {
         let canon = request_with(&[("短问题", Role::User)]);
         let doc = build_context_document(&canon, 100_000);
-        assert!(!doc.contains("已省略"), "未超限不应出现省略标记");
+        assert!(!doc.contains("omitted due to length limits"), "未超限不应出现省略标记");
         assert!(doc.contains("短问题"));
     }
 

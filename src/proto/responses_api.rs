@@ -64,13 +64,20 @@ pub fn parse(body: &Value, cfg: &Config) -> Result<CanonRequest, GatewayError> {
                             "user" | "system" | "developer" => {
                                 let text = content_to_text(content)?;
                                 let r = if role == "user" { Role::User } else { Role::System };
-                                canon.messages.push(CanonMessage::simple(r, text));
+                                let mut m = CanonMessage::simple(r, text);
+                                m.attachments = content_attachments(content);
+                                // 只有多媒体、没有文字的消息也要保留。
+                                if !m.content.is_empty() || !m.attachments.is_empty() {
+                                    canon.messages.push(m);
+                                }
                             }
                             "assistant" => {
                                 let text = content_to_text(content)?;
-                                canon
-                                    .messages
-                                    .push(CanonMessage::simple(Role::Assistant, text));
+                                let mut m = CanonMessage::simple(Role::Assistant, text);
+                                m.attachments = content_attachments(content);
+                                if !m.content.is_empty() || !m.attachments.is_empty() {
+                                    canon.messages.push(m);
+                                }
                             }
                             other => {
                                 return Err(GatewayError::bad_request(format!(

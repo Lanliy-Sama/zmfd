@@ -23,10 +23,29 @@ pub struct CanonToolCall {
     pub arguments: String,
 }
 
+/// 客户端随消息提交的多媒体附件。
+///
+/// 上游支持图片与文档（真机实测：PNG 能读出图中文字，PDF / txt 能读出正文）。
+/// 数据可能来自内联 base64（Anthropic image/document 块）或远程 URL
+/// （Responses 的 input_image.file_url），统一在这里归一化。
+#[derive(Debug, Clone)]
+pub struct CanonAttachment {
+    /// 原始 MIME 类型，例如 image/png、application/pdf。
+    pub mime: String,
+    /// 上传用的文件名（含正确扩展名，上游按扩展名识别类型）。
+    pub file_name: String,
+    /// 内联数据；与 url 二选一。
+    pub data: Option<Vec<u8>>,
+    /// 远程地址；与 data 二选一。pipeline 会先下载再上传。
+    pub url: Option<String>,
+}
+
 #[derive(Debug, Clone)]
 pub struct CanonMessage {
     pub role: Role,
     pub content: String,
+    /// 该消息携带的多媒体附件（按出现顺序）。
+    pub attachments: Vec<CanonAttachment>,
     /// assistant 消息携带的工具调用。
     pub tool_calls: Vec<CanonToolCall>,
     /// tool 消息对应的调用 ID。
@@ -40,6 +59,7 @@ impl CanonMessage {
         CanonMessage {
             role,
             content: content.into(),
+            attachments: Vec::new(),
             tool_calls: Vec::new(),
             tool_call_id: String::new(),
             name: String::new(),
@@ -81,7 +101,8 @@ impl CanonRequest {
 }
 
 /// 把消息 content（字符串或 part 数组）提取为纯文本。
-/// 遇到图片/文件等多媒体 part 时报错 —— 本网关只支持文本输入。
+/// 多媒体 part（image / file / document 等）不在这里报错，由
+/// `content_attachments` 单独提取后走附件通道。
 pub fn content_to_text(content: Option<&Value>) -> Result<String, GatewayError> {
     let Some(content) = content else {
         return Ok(String::new());
@@ -105,15 +126,17 @@ pub fn content_to_text(content: Option<&Value>) -> Result<String, GatewayError> 
                             // Anthropic tool_result 内容块出现在 user 消息里，
                             // 由各协议适配器单独处理，这里跳过。
                             "tool_use" | "tool_result" | "thinking" | "redacted_thinking" => {}
+                            // 多媒体块不贡献正文：图片/文件由 attachments 通道承载。
+                            "image" | "input_image" | "document" | "input_file" | "file" => {}
                             "" => {
                                 if let Some(t) = map.get("text").and_then(Value::as_str) {
                                     parts.push(t.to_string());
                                 }
                             }
                             _ => {
-                                return Err(GatewayError::bad_request(
-                                    "该网关当前只支持文本输入，不支持图片 / 文件等多媒体内容",
-                                ));
+                                return Err(GatewayError::bad_request(format!(
+                                    "不支持的 content 块类型: {kind}"
+                                )));
                             }
                         }
                     }
@@ -124,6 +147,198 @@ pub fn content_to_text(content: Option<&Value>) -> Result<String, GatewayError> 
         }
         _ => Ok(String::new()),
     }
+}
+
+/// MIME -> 上传文件名后缀。上游按扩展名判定类型，后缀不对会解析失败。
+pub fn ext_for_mime(mime: &str) -> &'static str {
+    let m = mime.trim().to_lowercase();
+    match m.as_str() {
+        "image/png" => "png",
+        "image/jpeg" | "image/jpg" => "jpg",
+        "image/gif" => "gif",
+        "image/webp" => "webp",
+        "image/bmp" => "bmp",
+        "application/pdf" => "pdf",
+        "text/plain" => "txt",
+        "text/markdown" => "md",
+        "text/csv" => "csv",
+        "application/json" => "json",
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document" => "docx",
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" => "xlsx",
+        "application/vnd.openxmlformats-officedocument.presentationml.presentation" => "pptx",
+        _ => "bin",
+    }
+}
+
+/// 从 data URL（`data:image/png;base64,....`）拆出 MIME 与字节。
+fn parse_data_url(url: &str) -> Option<(String, Vec<u8>)> {
+    let rest = url.strip_prefix("data:")?;
+    let (meta, payload) = rest.split_once(',')?;
+    let is_b64 = meta.contains(";base64");
+    let mime = meta.split(';').next().unwrap_or("").to_string();
+    if is_b64 {
+        use base64_decode::decode;
+        let bytes = decode(payload)?;
+        Some((mime, bytes))
+    } else {
+        None
+    }
+}
+
+/// 极简 base64 解码（RFC 4648 标准表，容忍换行与空白）。
+mod base64_decode {
+    pub fn decode(input: &str) -> Option<Vec<u8>> {
+        let mut out: Vec<u8> = Vec::with_capacity(input.len() / 4 * 3);
+        let mut buf: u32 = 0;
+        let mut bits = 0u32;
+        for ch in input.bytes() {
+            let v = match ch {
+                b'A'..=b'Z' => (ch - b'A') as u32,
+                b'a'..=b'z' => (ch - b'a') as u32 + 26,
+                b'0'..=b'9' => (ch - b'0') as u32 + 52,
+                b'+' => 62,
+                b'/' => 63,
+                b'=' => break,
+                _ if ch.is_ascii_whitespace() => continue,
+                _ => return None,
+            };
+            buf = (buf << 6) | v;
+            bits += 6;
+            if bits >= 8 {
+                bits -= 8;
+                out.push((buf >> bits) as u8);
+                buf &= (1 << bits) - 1;
+            }
+        }
+        Some(out)
+    }
+}
+
+/// 从 content 的 part 数组里提取多媒体附件。
+///
+/// 支持三种客户端形态：
+///   - Anthropic: {type:"image", source:{type:"base64"|"url", media_type, data|url}}
+///                {type:"document", source:{type:"base64"|"text", media_type, data}}
+///   - Responses: {type:"input_image", image_url:"..."} / {file_url}
+///                {type:"input_file", file_data:"..." | file_url, filename}
+pub fn content_attachments(content: Option<&Value>) -> Vec<CanonAttachment> {
+    let mut out: Vec<CanonAttachment> = Vec::new();
+    let Some(Value::Array(items)) = content else {
+        return out;
+    };
+    for (idx, item) in items.iter().enumerate() {
+        let Some(map) = item.as_object() else { continue };
+        let kind = map.get("type").and_then(Value::as_str).unwrap_or("");
+        match kind {
+            "image" | "document" => {
+                let Some(src) = map.get("source") else { continue };
+                let src_type = src.get("type").and_then(Value::as_str).unwrap_or("");
+                let media = src
+                    .get("media_type")
+                    .and_then(Value::as_str)
+                    .unwrap_or(if kind == "image" { "image/png" } else { "application/pdf" })
+                    .to_string();
+                match src_type {
+                    "base64" => {
+                        if let Some(data) = src.get("data").and_then(Value::as_str) {
+                            if let Some(bytes) = base64_decode::decode(data) {
+                                out.push(CanonAttachment {
+                                    file_name: format!("attachment-{idx}.{}", ext_for_mime(&media)),
+                                    mime: media,
+                                    data: Some(bytes),
+                                    url: None,
+                                });
+                            }
+                        }
+                    }
+                    "url" => {
+                        if let Some(url) = src.get("url").and_then(Value::as_str) {
+                            out.push(CanonAttachment {
+                                file_name: format!("attachment-{idx}.{}", ext_for_mime(&media)),
+                                mime: media,
+                                data: None,
+                                url: Some(url.to_string()),
+                            });
+                        }
+                    }
+                    "text" => {
+                        // Anthropic 纯文本 document：按文本附件上传。
+                        if let Some(data) = src.get("data").and_then(Value::as_str) {
+                            out.push(CanonAttachment {
+                                file_name: format!("attachment-{idx}.txt"),
+                                mime: "text/plain".to_string(),
+                                data: Some(data.as_bytes().to_vec()),
+                                url: None,
+                            });
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            "input_image" => {
+                if let Some(url) = map.get("image_url").and_then(Value::as_str) {
+                    if url.starts_with("data:") {
+                        if let Some((mime, bytes)) = parse_data_url(url) {
+                            out.push(CanonAttachment {
+                                file_name: format!("attachment-{idx}.{}", ext_for_mime(&mime)),
+                                mime,
+                                data: Some(bytes),
+                                url: None,
+                            });
+                        }
+                    } else if !url.is_empty() {
+                        out.push(CanonAttachment {
+                            file_name: format!("attachment-{idx}.png"),
+                            mime: "image/png".to_string(),
+                            data: None,
+                            url: Some(url.to_string()),
+                        });
+                    }
+                }
+            }
+            "input_file" | "file" => {
+                let name = map
+                    .get("filename")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let media = map
+                    .get("mime_type")
+                    .and_then(Value::as_str)
+                    .unwrap_or("application/pdf")
+                    .to_string();
+                if let Some(data) = map.get("file_data").and_then(Value::as_str) {
+                    if let Some(bytes) = base64_decode::decode(data) {
+                        let file_name = if name.is_empty() {
+                            format!("attachment-{idx}.{}", ext_for_mime(&media))
+                        } else {
+                            name
+                        };
+                        out.push(CanonAttachment {
+                            file_name,
+                            mime: media,
+                            data: Some(bytes),
+                            url: None,
+                        });
+                    }
+                } else if let Some(url) = map.get("file_url").and_then(Value::as_str) {
+                    let file_name = if name.is_empty() {
+                        format!("attachment-{idx}.{}", ext_for_mime(&media))
+                    } else {
+                        name
+                    };
+                    out.push(CanonAttachment {
+                        file_name,
+                        mime: media,
+                        data: None,
+                        url: Some(url.to_string()),
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+    out
 }
 
 /// Anthropic tool_result 的 content 提取（字符串或 [{type:"text",text}] 或 [{type:"tool_result"...}]）。

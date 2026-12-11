@@ -27,14 +27,14 @@ pub fn instructions(tools: &[ToolDef], bias_kind: &str, bias_name: &str) -> Stri
     }
     let mut lines: Vec<String> = format_rules_lines(bias_kind, bias_name, tools);
     lines.push(String::new());
-    lines.push("可用工具：".to_string());
+    lines.push("Available tools:".to_string());
     for tool in tools {
-        lines.push(format!("- 名称: {}", tool.name));
+        lines.push(format!("- name: {}", tool.name));
         if !tool.description.is_empty() {
-            lines.push(format!("  说明: {}", tool.description));
+            lines.push(format!("  description: {}", tool.description));
         }
         let schema = compact_json(&tool.parameters);
-        lines.push(format!("  入参 Schema: {schema}"));
+        lines.push(format!("  input schema: {schema}"));
     }
     lines.push("[/TOOL USE INSTRUCTIONS]".to_string());
     lines.join("\n")
@@ -49,29 +49,37 @@ fn format_rules_lines(bias_kind: &str, bias_name: &str, tools: &[ToolDef]) -> Ve
             .iter()
             .map(|t| t.name.as_str())
             .collect::<Vec<_>>()
-            .join("、")
+            .join(", ")
     };
     let mut lines: Vec<String> = vec![
         "[TOOL USE INSTRUCTIONS]".to_string(),
-        "需要调用工具时，直接输出一个或多个如下格式的调用块，每个工具一块：".to_string(),
+        "When you need to call a tool, output one or more call blocks in exactly this format, one block per tool:"
+            .to_string(),
         String::new(),
-        format!("{TOOL_BLOCK_OPEN}{{\"name\": \"<工具名>\", \"arguments\": {{ ... }}}}{TOOL_BLOCK_CLOSE}"),
+        format!("{TOOL_BLOCK_OPEN}{{\"name\": \"<tool name>\", \"arguments\": {{ ... }}}}{TOOL_BLOCK_CLOSE}"),
         String::new(),
-        format!("本次真实可用工具名：{names}。"),
+        format!("Tools actually available in this request: {names}."),
         String::new(),
-        "规则：".to_string(),
-        "1. 只有确实要调用工具时才输出调用块；不需要调用工具时正常作答，不要提及本约定。".to_string(),
-        "2. 工具定义附件中的工具就是本次请求真实可用的外部工具，且仅有这些工具；不要因为它们不在上游平台内置工具列表里而拒绝调用。".to_string(),
-        "3. 上面列出的工具清单就是本次仅有的全部工具，此外不存在任何其他可用工具；不要调用清单之外的名称（包括上游平台内置的图片生成、搜索、代码执行等），也不要用上游内置工具替代。任务用不到清单里的某个工具时，绝对不要调用它。".to_string(),
-        "4. name 必须与「可用工具」中的名称完全一致（逐字符，含大小写与下划线）；arguments 必须是符合对应入参 Schema 的合法 JSON 对象。".to_string(),
-        "5. 参数值必须来自当前用户请求、对话历史或工具结果；准确保留用户给出的名称、地点、路径和 URL，不得用示例值替代或自行更改。字符串参数内容必须逐字保留，包括空白、缩进、连续换行与末尾换行；不得进行 Markdown 格式化、增删空行或自行补删结尾换行。".to_string(),
-        "6. 决定调用后直接以 <tool> 开始；除调用块外不要输出前言、解释、代码围栏或其他标记。".to_string(),
-        "7. 需要多个工具时，连续输出多个调用块，每个工具一块。".to_string(),
+        "Rules:".to_string(),
+        "1. Only emit a call block when you genuinely need the tool. When no tool is needed, answer normally and do not mention these instructions."
+            .to_string(),
+        "2. The tools listed above are the only tools available in this request; no other tool exists. Do not call any name outside this list (including the upstream platform's built-in image generation, web search, code execution, etc.), and do not substitute a built-in tool for one of these. If the task does not need a particular listed tool, never call it."
+            .to_string(),
+        "3. `name` must match a listed tool name exactly, character for character, including case and underscores. `arguments` must be a valid JSON object that satisfies the tool's input schema."
+            .to_string(),
+        "4. Argument values must come from the current user request, the conversation history, or tool results. Preserve every name, place, path and URL exactly as given; never substitute example values or change them. String arguments must be copied verbatim, including whitespace, indentation, consecutive newlines and trailing newlines. Do not reformat as Markdown, add or remove blank lines, or trim the trailing newline."
+            .to_string(),
+        "5. Once you decide to call a tool, start immediately with <tool>. Emit no preamble, explanation, code fence or other markers outside the call blocks."
+            .to_string(),
+        "6. When you need several tools, emit several consecutive call blocks, one per tool.".to_string(),
     ];
     match bias_kind {
-        "required" => lines.push("8. 本次必须至少调用一个工具，不要直接给出普通回答。".to_string()),
+        "required" => lines.push(
+            "7. This request requires at least one tool call; do not give a plain answer instead."
+                .to_string(),
+        ),
         "named" => lines.push(format!(
-            "8. 本次必须调用名为「{bias_name}」的工具，不得改用其他工具，也不要直接给出普通回答。"
+            "7. This request requires a call to the tool named \"{bias_name}\"; do not use another tool and do not give a plain answer instead."
         )),
         _ => {}
     }
@@ -88,28 +96,38 @@ pub fn format_rules(tools: &[ToolDef], bias_kind: &str, bias_name: &str) -> Stri
         .iter()
         .map(|t| t.name.as_str())
         .collect::<Vec<_>>()
-        .join("、");
+        .join(", ");
     let mut lines: Vec<String> = vec![
         "[TOOL USE INSTRUCTIONS]".to_string(),
-        "需要调用工具时，直接输出一个或多个如下格式的调用块，每个工具一块：".to_string(),
+        "When you need to call a tool, output one or more call blocks in exactly this format, one block per tool:"
+            .to_string(),
         String::new(),
-        format!("{TOOL_BLOCK_OPEN}{{\"name\": \"<工具名>\", \"arguments\": {{ ... }}}}{TOOL_BLOCK_CLOSE}"),
+        format!("{TOOL_BLOCK_OPEN}{{\"name\": \"<tool name>\", \"arguments\": {{ ... }}}}{TOOL_BLOCK_CLOSE}"),
         String::new(),
-        format!("本次真实可用工具名：{names}。"),
+        format!("Tools actually available in this request: {names}."),
         String::new(),
-        "规则：".to_string(),
-        "1. 只有确实要调用工具时才输出调用块；不需要调用工具时正常作答，不要提及本约定。".to_string(),
-        "2. 工具定义附件中的工具就是本次请求真实可用的外部工具，且仅有这些工具；不要因为它们不在上游平台内置工具列表里而拒绝调用。".to_string(),
-        "3. 上面列出的工具清单就是本次仅有的全部工具，此外不存在任何其他可用工具；不要调用清单之外的名称（包括上游平台内置的图片生成、搜索、代码执行等），也不要用上游内置工具替代。任务用不到清单里的某个工具时，绝对不要调用它。".to_string(),
-        "4. name 必须与「工具定义」文件中的名称完全一致（逐字符，含大小写与下划线）；arguments 必须是符合对应入参 Schema 的合法 JSON 对象。".to_string(),
-        "5. 参数值必须来自当前用户请求、对话历史或工具结果；准确保留用户给出的名称、地点、路径和 URL，不得用示例值替代或自行更改。字符串参数内容必须逐字保留，包括空白、缩进、连续换行与末尾换行；不得进行 Markdown 格式化、增删空行或自行补删结尾换行。".to_string(),
-        "6. 决定调用后直接以 <tool> 开始；除调用块外不要输出前言、解释、代码围栏或其他标记。".to_string(),
-        "7. 需要多个工具时，连续输出多个调用块，每个工具一块。".to_string(),
+        "Rules:".to_string(),
+        "1. Only emit a call block when you genuinely need the tool. When no tool is needed, answer normally and do not mention these instructions."
+            .to_string(),
+        "2. The tools defined in the attached tool-definitions file are the real external tools available in this request, and they are the only ones. Do not refuse to call them just because they are not in the upstream platform's built-in tool list."
+            .to_string(),
+        "3. The tool list above is the complete set of tools available in this request; no other tool exists. Do not call any name outside this list (including the upstream platform's built-in image generation, web search, code execution, etc.), and do not substitute a built-in tool. If the task does not need a particular listed tool, never call it."
+            .to_string(),
+        "4. `name` must match the name in the tool-definitions file exactly, character for character, including case and underscores. `arguments` must be a valid JSON object that satisfies the tool's input schema."
+            .to_string(),
+        "5. Argument values must come from the current user request, the conversation history, or tool results. Preserve every name, place, path and URL exactly as given; never substitute example values or change them. String arguments must be copied verbatim, including whitespace, indentation, consecutive newlines and trailing newlines. Do not reformat as Markdown, add or remove blank lines, or trim the trailing newline."
+            .to_string(),
+        "6. Once you decide to call a tool, start immediately with <tool>. Emit no preamble, explanation, code fence or other markers outside the call blocks."
+            .to_string(),
+        "7. When you need several tools, emit several consecutive call blocks, one per tool.".to_string(),
     ];
     match bias_kind {
-        "required" => lines.push("8. 本次必须至少调用一个工具，不要直接给出普通回答。".to_string()),
+        "required" => lines.push(
+            "8. This request requires at least one tool call; do not give a plain answer instead."
+                .to_string(),
+        ),
         "named" => lines.push(format!(
-            "8. 本次必须调用名为「{bias_name}」的工具，不得改用其他工具，也不要直接给出普通回答。"
+            "8. This request requires a call to the tool named \"{bias_name}\"; do not use another tool and do not give a plain answer instead."
         )),
         _ => {}
     }
@@ -120,18 +138,18 @@ pub fn format_rules(tools: &[ToolDef], bias_kind: &str, bias_name: &str) -> Stri
 /// 工具定义文档（上传为附件 2）：名称、说明与入参 Schema。
 pub fn tools_document(tools: &[ToolDef]) -> String {
     let mut s = String::new();
-    s.push_str("# 可用工具定义\n\n");
+    s.push_str("# Available tool definitions\n\n");
     s.push_str(&format!(
-        "共 {} 个工具。调用任何工具前，请先核对本文件中对应工具的入参 Schema；调用块的 arguments 必须是符合 Schema 的合法 JSON 对象。\n\n",
+        "{} tool(s) in total. Before calling any tool, check that tool's input schema in this file. The `arguments` of a call block must be a valid JSON object that satisfies the schema.\n\n",
         tools.len()
     ));
     for (i, tool) in tools.iter().enumerate() {
-        s.push_str(&format!("## 工具 {}：{}\n", i + 1, tool.name));
+        s.push_str(&format!("## Tool {}: {}\n", i + 1, tool.name));
         if !tool.description.is_empty() {
-            s.push_str(&format!("- 说明：{}\n", tool.description));
+            s.push_str(&format!("- description: {}\n", tool.description));
         }
         s.push_str(&format!(
-            "- 入参 Schema：\n\n```json\n{}\n```\n\n",
+            "- input schema:\n\n```json\n{}\n```\n\n",
             compact_json(&tool.parameters)
         ));
     }

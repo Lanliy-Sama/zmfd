@@ -191,10 +191,10 @@ async fn pipeline_inner(
         // 它属于同一份对话历史，避免把后续分片当成另一段独立对话。
         let body = if part_total > 1 {
             format!(
-                "<!-- 对话上下文 第 {cur}/{total} 段 -->\n\
-                 > 本文件是同一份对话历史的第 {cur} 段，共 {total} 段。\
-                 请把所有分段按编号 1..{total} 顺序拼接后，再依据开头「下一步」作答；\
-                 不要把某一段单独当作完整历史。\n\n{chunk}",
+                "<!-- conversation context, part {cur} of {total} -->\n\
+                 > This file is part {cur} of {total} of the same conversation history. \
+                 Concatenate all parts in order 1..{total}, then follow the \"Next step\" section at the top. \
+                 Do not treat a single part as the complete history.\n\n{chunk}",
                 cur = index + 1,
                 total = part_total,
                 chunk = chunk,
@@ -206,19 +206,24 @@ async fn pipeline_inner(
         uploaded.push(file);
     }
 
+    // 3b. 客户端提交的多媒体附件（图片 / PDF / 文本文件）单独上传并挂在用户消息上。
+    //     失败不影响主流程：正文里会留下说明，模型知道有附件没传上去。
+    let media = upload_media_attachments(state, &token, &canon, &ts).await;
+
     let instruction = if tools_doc_attached {
-        build_instruction_with_files(&uploaded, &tool_format_rules)
+        build_instruction_with_files(&uploaded, &tool_format_rules, &media)
     } else {
         // 工具定义附件上传失败：Schema 退回正文（完整指令段），上下文仍走附件。
         let mut s = tool_instr.clone();
         s.push_str("\n\n");
-        s.push_str(&build_instruction_with_files(&uploaded, ""));
+        s.push_str(&build_instruction_with_files(&uploaded, "", &media));
         s
     };
     let body = upstream::build_chat_body(
         &cfg.upstream,
         &instruction,
         &uploaded,
+        &media,
         &effort,
         &selected_model,
     );
@@ -536,19 +541,24 @@ fn client_closed() -> GatewayError {
     GatewayError::new(499, "client_closed", "客户端已断开，已中止上游读取")
 }
 
-/// 消息正文（附件模式）：工具调用格式约定 + 附件清单与阅读顺序引导。
-/// 工具定义附件（命名的 tools-*.md）排在最前，其后是对话上下文分片。
+/// Message body for attachment mode: tool-call format rules + attachment manifest
+/// and reading order. The tool-definition file (named tools-*.md) comes first,
+/// followed by the context parts, then any user media attachments.
 fn build_instruction_with_files(
     files: &[UploadedFile],
     tool_format_rules: &str,
+    media: &[UploadedFile],
 ) -> String {
     let mut s = String::new();
     if !tool_format_rules.is_empty() {
         s.push_str(tool_format_rules);
         s.push_str("\n\n");
     }
-    s.push_str(&format!("本次请求共附带 {} 个文件，请按以下顺序通读：\n", files.len()));
-    // 上下文分片 = 非 tools-* 的文件，按出现顺序编号。
+    s.push_str(&format!(
+        "This request carries {} attached file(s). Read them in the order below:\n",
+        files.len()
+    ));
+    // Context parts = everything that is not a tools-* file, numbered in order.
     let context_total = files
         .iter()
         .filter(|f| !f.file_name.starts_with("tools-"))
@@ -557,7 +567,7 @@ fn build_instruction_with_files(
     for (i, f) in files.iter().enumerate() {
         if f.file_name.starts_with("tools-") {
             s.push_str(&format!(
-                "{}. 《{}》—— 可用工具定义：所有可用工具的名称、说明与入参 Schema\n",
+                "{}. 《{}》 — available tool definitions: names, descriptions and input schemas of every callable tool\n",
                 i + 1,
                 f.file_name
             ));
@@ -566,7 +576,7 @@ fn build_instruction_with_files(
         context_index += 1;
         if context_total > 1 {
             s.push_str(&format!(
-                "{}. 《{}》—— 对话上下文第 {} / {} 段：需按顺序拼接后才是完整对话历史\n",
+                "{}. 《{}》 — conversation context, part {} of {}: concatenate all parts in order to get the full history\n",
                 i + 1,
                 f.file_name,
                 context_index,
@@ -574,16 +584,102 @@ fn build_instruction_with_files(
             ));
         } else {
             s.push_str(&format!(
-                "{}. 《{}》—— 对话上下文：本次调用的完整对话历史，开头「下一步」为当前任务\n",
+                "{}. 《{}》 — conversation context: the complete history of this call; the \"Next step\" section at the top states the current task\n",
                 i + 1,
                 f.file_name
             ));
         }
     }
+    if !media.is_empty() {
+        s.push_str(&format!(
+            "\nThe user also attached {} media file(s) (images / documents). Read their actual content and answer based on it:\n",
+            media.len()
+        ));
+        for f in media {
+            s.push_str(&format!("- 《{}》 ({} bytes)\n", f.file_name, f.file_size));
+        }
+    }
     s.push_str(
-        "\n阅读顺序：先查阅「可用工具定义」文件（如存在）了解每个工具的入参 Schema；再按顺序通读所有「对话上下文」文件（若分为多段，需拼接后才是完整历史），明确开头「下一步」的当前任务；然后决定直接作答，或按上述约定输出工具调用块。\n除这些文件外没有其他上下文信息。\n",
+        "\nReading order: first consult the \"available tool definitions\" file (if present) to learn each tool's input schema; then read every \"conversation context\" file in order (concatenate the parts if there are several — one part alone is not the full history) and identify the current task from the \"Next step\" section at the top; then either answer directly or emit tool call blocks as specified above.\nThere is no context beyond these files.\n",
     );
     s
+}
+
+/// 上传客户端提交的多媒体附件，返回可直接挂到用户消息上的文件块。
+///
+/// 上游按扩展名识别类型，所以文件名必须带正确后缀；URL 形态的附件由网关
+/// 先下载再上传（上游不保证能直接访问客户端给的地址）。
+/// 失败不阻断主流程：跳过该附件并留日志，模型仍能看到其余内容。
+async fn upload_media_attachments(
+    state: &Arc<AppState>,
+    token: &str,
+    canon: &CanonRequest,
+    ts: &u64,
+) -> Vec<UploadedFile> {
+    // 附件数量与单文件大小都设上限：上游对一条消息的附件数有限制，
+    // 太多附件还会挤占上下文可见窗口。
+    const MAX_MEDIA_FILES: usize = 8;
+    const MAX_MEDIA_BYTES: usize = 32 * 1024 * 1024;
+    let mut out: Vec<UploadedFile> = Vec::new();
+    let mut index = 0usize;
+    for msg in &canon.messages {
+        for att in &msg.attachments {
+            index += 1;
+            if out.len() >= MAX_MEDIA_FILES {
+                eprintln!(
+                    "[zmfd] 多媒体附件超过 {MAX_MEDIA_FILES} 个，其余跳过（避免挤占上下文窗口）"
+                );
+                return out;
+            }
+            if att.data.as_ref().map(|d| d.len()).unwrap_or(0) > MAX_MEDIA_BYTES {
+                eprintln!("[zmfd] 多媒体附件过大，跳过: {}", att.file_name);
+                continue;
+            }
+            let bytes = match (&att.data, &att.url) {
+                (Some(data), _) => data.clone(),
+                (None, Some(url)) => match fetch_remote_media(state, url).await {
+                    Ok(b) => b,
+                    Err(e) => {
+                        eprintln!("[zmfd] 多媒体附件下载失败（忽略）: {url}: {e}");
+                        continue;
+                    }
+                },
+                (None, None) => continue,
+            };
+            // 给文件名加请求级前缀，避免多轮历史里同名附件在面板里难以区分。
+            let name = format!("media-{ts}-{index}-{}", att.file_name);
+            match upload_attachment(state, token, &name, bytes, 2).await {
+                Ok(f) => {
+                    eprintln!(
+                        "[zmfd] 多媒体附件已上传: {} ({}, {} bytes)",
+                        f.file_name, att.mime, f.file_size
+                    );
+                    out.push(f);
+                }
+                Err(e) => eprintln!("[zmfd] 多媒体附件上传失败（忽略）: {}: {e}", att.file_name),
+            }
+        }
+    }
+    out
+}
+
+/// 下载客户端以 URL 形式给出的多媒体内容。
+async fn fetch_remote_media(state: &Arc<AppState>, url: &str) -> Result<Vec<u8>, String> {
+    let client = state.http();
+    let resp = client
+        .get(url)
+        .timeout(Duration::from_secs(120))
+        .send()
+        .await
+        .map_err(|e| format!("请求失败: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("HTTP {}", resp.status()));
+    }
+    let bytes = resp
+        .bytes()
+        .await
+        .map_err(|e| format!("读取失败: {e}"))?;
+    Ok(bytes.to_vec())
 }
 
 async fn upload_attachment(

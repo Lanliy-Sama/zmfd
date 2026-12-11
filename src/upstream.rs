@@ -212,19 +212,22 @@ fn normal_chat_meta(effort: &str) -> (&'static str, &'static str) {
 
 /// 构造普通对话流式请求体（与官方 ChatList 的 Che 函数构造一致的字段集）。
 /// files 为按阅读顺序排列的附件（多文件合入同一个 file 块数组，order 递增）。
+/// media 为客户端提交的图片/文档，排在上下文附件之后（order 继续递增）。
 pub fn build_chat_body(
     cfg: &UpstreamConfig,
     instruction: &str,
     files: &[UploadedFile],
+    media: &[UploadedFile],
     effort: &str,
     selected_model: &str,
 ) -> Value {
     let mut content = vec![json!({"type": "text", "text": instruction})];
-    if !files.is_empty() {
+    let all: Vec<&UploadedFile> = files.iter().chain(media.iter()).collect();
+    if !all.is_empty() {
         // 附件块形态实测（官方前端 Che 函数）：file 是数组，元素带
         // url / cover_images / order / width / height 字段，缺任何一个都会
         // 被上游以 {"status":400,"message":"invalid param"} 拒绝。
-        let items: Vec<Value> = files
+        let items: Vec<Value> = all
             .iter()
             .enumerate()
             .map(|(i, f)| {
@@ -760,13 +763,13 @@ mod tests {
     #[test]
     fn normal_chat_body_maps_effort_to_official_fields() {
         let cfg = UpstreamConfig::with_defaults();
-        let body = build_chat_body(&cfg, "任务", &[], "low", "glm-5.3-flash");
+        let body = build_chat_body(&cfg, "任务", &[], &[], "low", "glm-5.3-flash");
         let meta = body.get("meta_data").expect("meta_data");
         assert_eq!(meta.get("chat_mode").and_then(Value::as_str), Some(""));
         assert_eq!(meta.get("reasoning_effort").and_then(Value::as_str), Some("max"));
         assert_eq!(meta.get("selected_model").and_then(Value::as_str), Some("glm-5.3-flash"));
 
-        let body = build_chat_body(&cfg, "任务", &[], "max", "glm-5.3");
+        let body = build_chat_body(&cfg, "任务", &[], &[], "max", "glm-5.3");
         let meta = body.get("meta_data").expect("meta_data");
         assert_eq!(meta.get("chat_mode").and_then(Value::as_str), Some("deep_thinking"));
         assert_eq!(meta.get("reasoning_effort").and_then(Value::as_str), Some("max"));

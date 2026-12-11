@@ -92,6 +92,9 @@ pub fn parse(body: &Value, cfg: &Config) -> Result<CanonRequest, GatewayError> {
                                         .and_then(Value::as_str)
                                         .unwrap_or("")
                                         .to_string();
+                                    // tool_result 里也可能带图片（例如读图工具），
+                                    // 一并作为附件上传。
+                                    m.attachments = content_attachments(block.get("content"));
                                     canon.messages.push(m);
                                 }
                                 // image 等不支持的内容在 content_to_text 语义下报错更诚实，
@@ -103,7 +106,18 @@ pub fn parse(body: &Value, cfg: &Config) -> Result<CanonRequest, GatewayError> {
                     _ => {}
                 }
                 if !text_buf.is_empty() {
-                    canon.messages.push(CanonMessage::simple(canon_role, text_buf));
+                    let mut m = CanonMessage::simple(canon_role, text_buf);
+                    m.attachments = content_attachments(msg.get("content"));
+                    canon.messages.push(m);
+                } else {
+                    // 只有多媒体、没有文字的消息同样要保留：否则用户只发一张图
+                    // 时会被整条丢掉。
+                    let attachments = content_attachments(msg.get("content"));
+                    if !attachments.is_empty() {
+                        let mut m = CanonMessage::simple(canon_role, String::new());
+                        m.attachments = attachments;
+                        canon.messages.push(m);
+                    }
                 }
             }
             "assistant" => {
