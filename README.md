@@ -1,6 +1,6 @@
 # agentmore2api
 
-`agentmore.chatglm.cn`（智谱清言 AgentMore · 网页端对话模式）反向网关。把网页端聊天封装成标准 API：
+`chatglm.cn`（智谱清言 · 网页端普通对话模式）反向网关。把网页端聊天封装成标准 API：
 
 - **POST `/v1/responses`** — OpenAI Responses（流式 / 非流式）
 - **POST `/v1/messages`** — Anthropic Messages（流式 / 非流式）
@@ -42,7 +42,7 @@ agentmore2api.exe --host 127.0.0.1 --port 8795 --config config.json
 
 两种方式（面板「账号凭据」页可在线维护）：
 
-1. **refresh_token（推荐）**：浏览器登录 agentmore.chatglm.cn 后，DevTools → Application → Cookies → 复制 `chatglm_refresh_token`，粘贴进面板账号列表。令牌轮换会自动写回配置文件；支持多账号轮转。
+1. **refresh_token（推荐）**：浏览器登录 chatglm.cn 后，DevTools → Application → Cookies → 复制 `chatglm_refresh_token`，粘贴进面板账号列表。令牌轮换会自动写回配置文件；支持多账号轮转。
 2. **游客回退**：不配置账号时自动走 `POST /chatglm/user-api/guest/access` 免登录令牌（配置 `guest_fallback: true`，默认开启）。
 
 > **实测结论（2026-11-11，基于官方前端逆向 + 真实探针）**：
@@ -71,6 +71,7 @@ agentmore2api.exe --host 127.0.0.1 --port 8795 --config config.json
 > - **v1.0.28 附件吞字规避（2026-12-05）**：上游会从**附件正文**里删掉小写连写的 `tool` + `_` + `call`（同一字符串走正文或模型输出方向都完好，只有附件读取方向被过滤；方括号、反引号、`\u005f` 转义等包裹写法全部无效）。大项目历史里这类标识符极常见，被吞后模型读到的是残缺代码。现在写附件前在该词中间插入零宽空格（U+200B），并在文档顶部说明阅读时忽略该字符；真机确认模型能正确还原标识符。
 > - **v1.0.28 每账号并发闸门（2026-12-05）**：并发限制此前是全局信号量——多账号共享同一份额度，且账号轮转可能让同一账号同时接到多份请求，累加后触发上游长时间 429 风控。现在每个账号槽位持有独立信号量（上限 `max_concurrency`，1~3），`acquire_slot` 把选账号与拿许可合并为原子操作：优先挑有空闲额度的账号，全部占满才排队；许可随请求租约活到结束才释放。面板 `/api/status` 的 `concurrency` 改为展示每账号占用（`slots`）。同轮修复令牌刷新在持有账号池锁时发起网络请求的问题。
 > - **v1.0.28 多媒体输入（2026-12-12）**：真机实测确认上游能真正读取上传内容（PNG 图内文字、PDF 正文、txt 正文都能准确复述）。现在支持 Anthropic `image` / `document` 块（base64、url、text 三种 source）与 Responses `input_image` / `input_file`（含 data URL）；`tool_result` 里内嵌的图片同样会作为附件上传。只有多媒体、没有文字的消息不再被整条丢弃。网关统一负责上传（URL 形态先下载），上限 8 个文件、单个 32MB，超出跳过并留日志而非中断请求；上下文文档里为历史多媒体保留占位说明。
+> - **v1.0.28 上游切换到 chatglm.cn 主站（2026-12-18）**：默认上游基址由 `https://agentmore.chatglm.cn` 改为 `https://chatglm.cn`。真机验证主站整套链路可用：令牌刷新、附件上传、普通对话流、会话列表与删除均返回 200，附件内容可被模型正常读取。旧配置里若仍是 AgentMore 子域默认值，加载时自动迁移到主站；其它自定义地址保持不变。
 > - **v1.0.28 提示词改为英文（2026-12-12）**：工具调用约定、工具定义文档、上下文文档、附件阅读引导与分片说明全部改为英文。改后完整严格矩阵 16/16 通过，10 万字符上下文下的工具调用与参数保真同样通过。上游的附件字符过滤规避说明同步改为英文表述。
 > - **v1.0.28 429 账号冷却（2026-12-05）**：上游风控对持续重试会延长限制窗口。此前 429 会立刻重试一次（一次限流放大成两次请求），且被限流的账号仍会继续接请求。现在 429 不重试、直接抛出；该账号进入 60s 冷却，冷却期内不参与分配（多账号时自动转到其他账号）；冷却期取得的第一个成功响应会清除标记；全部账号都在冷却时最多等 5s，超过直接返回 429 让客户端自行退避，避免请求挂死。真机验证：冷却期内请求 0.0s 返回并带上剩余秒数，上游请求数降为 0。
 > - **v1.0.27 失败路径也清理会话（2026-11-30）**：「请求结束后删除上游会话」此前只在成功收尾时执行——流式转发中客户端断开、上游错误/超时等提前 return 的路径都会留下孤儿会话。现在收尾判定抽为独立函数，成功与所有失败路径统一经过后再删除会话（面板开关 `upstream.delete_conversation` 不变，默认开启）。同轮完整严格矩阵复测 16/16。
@@ -93,7 +94,7 @@ X-Sign 签名密钥是官方网页端 JS 中的公开协议指纹常量，已内
 | `max_concurrency` | **每账号**上游并发上限，硬性 1~3；超出该账号上限的请求排队 | 3 |
 | `accounts` | refresh_token 账号池 | 空 |
 | `guest_fallback` | 无账号时游客回退 | true |
-| `upstream.base_url` | 上游基址 | `https://agentmore.chatglm.cn` |
+| `upstream.base_url` | 上游基址（旧配置里的 `https://agentmore.chatglm.cn` 会自动迁移到主站） | `https://chatglm.cn` |
 | `upstream.assistant_id` | 对话模式 assistant_id | 内置默认值 |
 | `upstream.max_context_chars` | 上下文总字符上限，超出时丢弃**最旧**的历史 | 131072 |
 | `upstream.max_attachment_chars` | 单附件字符上限，尽量整份上下文装一个附件（多附件会共享上游可见配额） | 131072 |

@@ -1,4 +1,4 @@
-//! agentmore2api —— agentmore.chatglm.cn（对话模式）反向网关。
+//! agentmore2api —— chatglm.cn（对话模式）反向网关。
 //!
 //! 提供三种协议入口：
 //!   POST /v1/responses          OpenAI Responses

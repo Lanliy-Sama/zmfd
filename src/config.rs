@@ -6,7 +6,9 @@ use std::path::PathBuf;
 
 pub const DEFAULT_SIGN_SECRET: &str = "8a1317a7468aa3ad86e997d08f3f31cb";
 pub const DEFAULT_ASSISTANT_ID: &str = "65940acff94777010aa6b796";
-pub const DEFAULT_BASE_URL: &str = "https://agentmore.chatglm.cn";
+pub const DEFAULT_BASE_URL: &str = "https://chatglm.cn";
+/// 旧版默认上游基址（AgentMore 子域）。加载旧配置时自动迁移到主站。
+pub const LEGACY_BASE_URL: &str = "https://agentmore.chatglm.cn";
 
 /// 并发硬上限：上游对并发敏感，最高 3。
 pub const MAX_CONCURRENCY_CAP: usize = 3;
@@ -180,6 +182,11 @@ impl Config {
             self.upstream.effort_override = String::new();
         }
         if self.upstream.base_url.trim().is_empty() {
+            self.upstream.base_url = DEFAULT_BASE_URL.to_string();
+        }
+        let base_trimmed = self.upstream.base_url.trim().trim_end_matches('/').to_string();
+        if base_trimmed.eq_ignore_ascii_case(LEGACY_BASE_URL) {
+            // 旧配置默认值迁移到 chatglm.cn 主站（AgentMore 子域已不再作为默认上游）。
             self.upstream.base_url = DEFAULT_BASE_URL.to_string();
         }
         if self.upstream.sign_secret.trim().is_empty() {

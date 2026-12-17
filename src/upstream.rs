@@ -1,4 +1,4 @@
-//! 与 agentmore.chatglm.cn 的实际网络交互：签名头、文件上传、普通对话流、会话清理、SSE 解析。
+//! 与 chatglm.cn（对话模式）的实际网络交互：签名头、文件上传、普通对话流、会话清理、SSE 解析。
 //!
 //! 端点（均相对上游基址，官方前端同源调用）：
 //!   POST /chatglm/user-api/guest/access                    游客令牌
@@ -781,6 +781,23 @@ mod tests {
         cfg.upstream.chat_mode = "chat_agent".to_string();
         cfg.normalize();
         assert_eq!(cfg.upstream.chat_mode, "chat");
+    }
+
+    #[test]
+    fn config_normalize_migrates_legacy_base_url() {
+        // 旧配置默认值（AgentMore 子域）必须自动迁移到 chatglm.cn 主站；
+        // 用户自定义的其它地址保持不动。
+        let mut cfg = crate::config::Config::default();
+        assert_eq!(cfg.upstream.base_url, "https://chatglm.cn");
+        cfg.upstream.base_url = "https://agentmore.chatglm.cn".to_string();
+        cfg.normalize();
+        assert_eq!(cfg.upstream.base_url, "https://chatglm.cn");
+        cfg.upstream.base_url = "https://agentmore.chatglm.cn/".to_string();
+        cfg.normalize();
+        assert_eq!(cfg.upstream.base_url, "https://chatglm.cn");
+        cfg.upstream.base_url = "https://custom.example.com/".to_string();
+        cfg.normalize();
+        assert_eq!(cfg.upstream.base_url, "https://custom.example.com");
     }
 
     #[test]
