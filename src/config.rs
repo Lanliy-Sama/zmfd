@@ -36,11 +36,6 @@ pub struct UpstreamConfig {
     pub delete_conversation: bool,
     /// 上传文件时的 from 字段（官方前端固定为 claw）。
     pub upload_from: String,
-    /// 上下文文件最大字符数（超出拆分为多个附件）。
-    pub max_context_chars: usize,
-    /// 单个附件最大字符数：超过时拆分为多个附件按顺序上传。
-    /// 上游对超大附件会拒绝或超时（实测 10 万字符开始不稳定）。
-    pub max_attachment_chars: usize,
     /// SSE 相邻数据包最大空闲秒数（超时判定流已死）。
     pub stream_idle_timeout_secs: u64,
     /// 单次请求总时长上限秒数。
@@ -69,14 +64,6 @@ impl UpstreamConfig {
             selected_model: "glm-5.3".to_string(),
             delete_conversation: true,
             upload_from: "claw".to_string(),
-            // 上游读取窗口实测（2026-12 真机盲测，单附件埋唯一标记 + 不给候选提问）：
-            // 单附件约 21.5 万字符后开始丢尾部；两个附件合计约 20 万字符即丢尾部
-            // （多附件共用可见配额）。取 131072（128K）作为上下文总上限，
-            // 留足余量，避免中英混排 + 分片包装叠加后压到上游边界。
-            max_context_chars: 131_072,
-            // 单附件上传上限远大于此（实测 100 万字符仍可上传），但多附件会
-            // 共享可见配额，所以尽量用少量大附件：默认整份上下文装进一个附件。
-            max_attachment_chars: 131_072,
             stream_idle_timeout_secs: 90,
             total_timeout_secs: 900,
         }
@@ -200,18 +187,6 @@ impl Config {
         self.upstream.chat_mode = "chat".to_string();
         if self.upstream.upload_from.trim().is_empty() {
             self.upstream.upload_from = "claw".to_string();
-        }
-        if self.upstream.max_context_chars < 2_000 {
-            self.upstream.max_context_chars = 2_000;
-        }
-        // 缺失或非法的旧配置会得到 0：必须钳制到安全区间，否则分片会除零。
-        // 默认 131072（128K）：上游单附件约 21.5 万字符后丢尾部、多附件合计
-        // 约 20 万字符即丢尾部（真机盲测），再大也不会真的送进模型。
-        if self.upstream.max_attachment_chars < 2_000 {
-            self.upstream.max_attachment_chars = 131_072;
-        }
-        if self.upstream.max_attachment_chars > self.upstream.max_context_chars {
-            self.upstream.max_attachment_chars = self.upstream.max_context_chars;
         }
         if self.upstream.stream_idle_timeout_secs < 10 {
             self.upstream.stream_idle_timeout_secs = 10;

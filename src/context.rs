@@ -1,13 +1,12 @@
-//! 把协议层的规范消息序列化为「上下文文件」（Markdown）。
+//! 把协议层的规范消息序列化为「上下文附件」（Markdown）。
 //!
-//! 上游对话模式的入口是单条 user 消息 + 可选文件附件。这里把完整多轮历史
-//! （含工具调用与工具结果）压平成一个 Markdown 文档作为附件上传，模型无沙箱、
-//! 附件内容直接可见；消息正文只放任务说明与工具调用格式约定。
+//! 上游对话模式的入口是单条 user 消息 + 文件附件。这里把工具定义与完整多轮
+//! 历史（含工具调用与工具结果）合并成一个 Markdown 文档作为**单个**附件上传，
+//! 模型无沙箱、附件内容直接可见；消息正文只放任务说明与工具调用格式约定。
 //!
-//! 上游读取窗口（实测）：单附件约 21.5 万字符，超出部分从**尾部**开始丢弃；
-//! 多附件合计配额约 20 万字符，且中文与 ASCII 都按字符计。因此文档必须把
-//! 任务指令与格式约定放在最前面，历史按「越近越靠前」排列，保证被截掉的
-//! 永远是最旧的历史而不是当前任务。
+//! 上游读取窗口（实测）：单附件约 21.5 万字符，超出部分从**尾部**开始丢弃。
+//! 因此文档把任务指令放在最前面、工具定义次之、对话历史按「越近越靠前」排列，
+//! 保证被截掉的永远是最旧的历史而不是当前任务或工具定义。
 
 use crate::proto::{CanonRequest, Role};
 
@@ -30,14 +29,22 @@ fn sanitize_for_attachment(text: &str) -> String {
     text.replace(FILTERED, FILTERED_ESCAPED)
 }
 
-/// 构建上下文文档。超过 max_chars 时从尾部丢弃最旧的历史。
-pub fn build_context_document(canon: &CanonRequest, max_chars: usize) -> String {
+/// 构建合并后的上下文附件文档：工具定义（如有）+ 对话历史。
+///
+/// 工具定义与上下文合并在同一个附件中（工具定义在前，历史在后），
+/// 不再拆分多个附件；输入规模由调用端 130000 token 硬上限控制。
+/// `tools_doc` 为空表示本次请求没有工具。
+pub fn build_attachment_document(canon: &CanonRequest, tools_doc: &str) -> String {
+    let has_tools = !tools_doc.trim().is_empty();
     // 「下一步」在前：上游超限只丢尾部，把任务指令放在文首才不会被截掉。
-    // 此前把它放在文末并做「保头保尾」截断，大上下文下任务指令整段丢失。
     let mut doc = String::new();
     doc.push_str("# Conversation context\n\n");
-    doc.push_str("> This file is the complete conversation history passed to a single API call (possibly multi-turn). Read all of it.\n");
-    doc.push_str("> The history below is in reverse chronological order: earlier sections are more recent.\n\n");
+    if has_tools {
+        doc.push_str("> This file is the complete input passed to a single API call (possibly multi-turn): the available tool definitions, followed by the conversation history. Read all of it.\n");
+    } else {
+        doc.push_str("> This file is the complete conversation history passed to a single API call (possibly multi-turn). Read all of it.\n");
+    }
+    doc.push_str("> The conversation history below is in reverse chronological order: earlier sections are more recent.\n\n");
     doc.push_str(SANITIZE_NOTE);
     doc.push('\n');
     doc.push_str("## Next step\n");
@@ -46,6 +53,10 @@ pub fn build_context_document(canon: &CanonRequest, max_chars: usize) -> String 
     doc.push_str("2. If the most recent message is from [user], answer it; if it is a [tool result], continue from that result.\n");
     doc.push_str("3. If the message body contains [TOOL USE INSTRUCTIONS] and a tool call is genuinely needed, emit call blocks in the specified <tool> format; otherwise answer normally.\n");
     doc.push_str("\n---\n\n");
+    if has_tools {
+        doc.push_str(tools_doc.trim_end());
+        doc.push_str("\n\n---\n\n");
+    }
     doc.push_str("## Conversation history (newest → oldest)\n\n");
 
     // 历史倒序：最近的轮次紧跟在任务指令之后，确保落在可见窗口内。
@@ -87,23 +98,7 @@ pub fn build_context_document(canon: &CanonRequest, max_chars: usize) -> String 
         doc.push_str(&format!("## {head}\n{body}\n\n", head = head, body = body.trim_end()));
     }
 
-    // 先转义再截断：转义会改变长度，顺序反了会让最终投递量超过上限。
-    truncate_tail(&sanitize_for_attachment(&doc), max_chars)
-}
-
-/// 超长时丢弃尾部：上游只保证前约 21 万字符可见，且被截断的是尾部。
-/// 保留量按上限的 96%：配置默认 18 万已在上游窗口内，这里只留少量余量
-/// （省略标记 + 分片包装），不再额外砍掉可用内容。
-fn truncate_tail(doc: &str, max_chars: usize) -> String {
-    let chars: Vec<char> = doc.chars().collect();
-    if chars.len() <= max_chars {
-        return doc.to_string();
-    }
-    let keep = max_chars * 96 / 100;
-    let mut out = String::with_capacity(max_chars + 128);
-    out.extend(chars[..keep].iter());
-    out.push_str("\n\n[…… earlier conversation history omitted due to length limits ……]\n");
-    out
+    sanitize_for_attachment(&doc)
 }
 
 #[cfg(test)]
@@ -122,9 +117,8 @@ mod tests {
     #[test]
     fn task_instruction_is_at_the_beginning() {
         // 上游超限只丢尾部：任务指令必须在文首，否则大上下文下整段丢失。
-        // 小文档里断言它落在很靠前的位置；大文档由下面的截断测试保证仍存在。
         let canon = request_with(&[("你好", Role::User)]);
-        let doc = build_context_document(&canon, 100_000);
+        let doc = build_attachment_document(&canon, "");
         let step = doc.find("## Next step").expect("缺少 Next step 段");
         let hist = doc.find("## Conversation history").expect("缺少历史段");
         assert!(step < hist, "任务指令必须排在对话历史之前");
@@ -139,7 +133,7 @@ mod tests {
             ("中间的消息", Role::Assistant),
             ("最新的消息", Role::User),
         ]);
-        let doc = build_context_document(&canon, 100_000);
+        let doc = build_attachment_document(&canon, "");
         let newest = doc.find("最新的消息").expect("缺少最新消息");
         let middle = doc.find("中间的消息").expect("缺少中间消息");
         let oldest = doc.find("最早的消息").expect("缺少最早消息");
@@ -147,35 +141,39 @@ mod tests {
     }
 
     #[test]
-    fn truncation_drops_tail_and_keeps_instruction() {
-        // 超长文档：只保留前缀并丢弃尾部，且文首任务指令与**最新**消息不被截掉。
-        // 入参按时间正序：最旧的在前、最新的在后；文档输出倒序，于是最旧的内容
-        // 落在尾部，正好是上游会丢弃的那一端。
-        // 填充量按需生成：只要能把最旧消息挤出保留窗口即可，不用造超大字符串
-        // （Windows 构建机上过大的测试数据曾触发 STATUS_STACK_BUFFER_OVERRUN）。
+    fn tools_and_context_are_merged_in_one_document() {
+        // 工具定义与对话上下文合并进同一份附件文档，且工具定义排在历史之前。
+        let canon = request_with(&[("最新的问题", Role::User)]);
+        let tools_doc = "# Available tool definitions\n\n## Tool 1: Bash\n";
+        let doc = build_attachment_document(&canon, tools_doc);
+        let step = doc.find("## Next step").expect("缺少 Next step 段");
+        let tools = doc.find("Available tool definitions").expect("缺少工具定义");
+        let hist = doc.find("## Conversation history").expect("缺少历史段");
+        assert!(step < tools && tools < hist, "顺序应为任务指令→工具定义→对话历史");
+        assert!(doc.contains("Tool 1: Bash"));
+        assert!(doc.contains("最新的问题"));
+    }
+
+    #[test]
+    fn long_context_is_not_truncated() {
+        // 上下文不再按字符数静默截断；超限由调用端 token 硬上限返回错误。
         let big = "填充内容".repeat(12_000);
         let canon = request_with(&[
             ("最旧的问题", Role::User),
             (&big, Role::Assistant),
             ("最新的问题", Role::User),
         ]);
-        // 上限取 2 万：文档约 4.8 万字符，必定触发截断；保留窗口只有约 1.9 万，
-        // 足够装下头部与最新的消息，最旧的消息被挤出。
-        let doc = build_context_document(&canon, 20_000);
-        assert!(doc.chars().count() <= 20_000, "文档必须受上限约束");
-        assert!(doc.contains("## Next step"), "截断后任务指令仍须存在");
-        assert!(doc.contains("最新的问题"), "截断后最新消息仍须存在");
-        assert!(!doc.contains("最旧的问题"), "截断应丢弃最旧的内容");
-        assert!(
-            doc.contains("earlier conversation history omitted due to length limits"),
-            "缺少省略标记"
-        );
+        let doc = build_attachment_document(&canon, "");
+        assert!(doc.contains("## Next step"), "任务指令仍须存在");
+        assert!(doc.contains("最新的问题"), "最新消息仍须存在");
+        assert!(doc.contains("最旧的问题"), "最旧的消息不得被静默截掉");
+        assert!(!doc.contains("omitted due to length limits"), "不得出现截断省略标记");
     }
 
     #[test]
     fn short_context_is_not_truncated() {
         let canon = request_with(&[("短问题", Role::User)]);
-        let doc = build_context_document(&canon, 100_000);
+        let doc = build_attachment_document(&canon, "");
         assert!(!doc.contains("omitted due to length limits"), "未超限不应出现省略标记");
         assert!(doc.contains("短问题"));
     }
@@ -188,7 +186,7 @@ mod tests {
             ("调用 scan_tool_calls(span) 时出错", Role::User),
             ("TOOL_CALL_OPEN 与 <tool> 不受影响", Role::Assistant),
         ]);
-        let doc = build_context_document(&canon, 100_000);
+        let doc = build_attachment_document(&canon, "");
         assert!(!doc.contains(FILTERED), "文档里不得残留会被上游删除的字面量");
         assert!(doc.contains(FILTERED_ESCAPED), "应替换为插零宽空格的形态");
         assert!(doc.contains("TOOL_CALL_OPEN"), "大写形态不受过滤，应原样保留");

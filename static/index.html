@@ -409,9 +409,8 @@
         </div>
         <div class="card span-2">
           <h3><span class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg></span>限流与行为</h3>
-          <p class="desc">上下文附件最大字符数与流超时；调试日志写入服务端 stderr。</p>
+          <p class="desc">输入 token 硬上限 130000（固定）；流超时；调试日志写入服务端 stderr。</p>
           <div class="fields">
-            <div class="field"><label for="f_max_context_chars">上下文附件最大字符数</label><input type="number" id="f_max_context_chars" /><div class="hint">超长时保头保尾截断。</div></div>
             <div class="field"><label for="f_stream_idle_timeout_secs">流空闲超时（秒）</label><input type="number" id="f_stream_idle_timeout_secs" /><div class="hint">相邻数据包最大空闲时间。</div></div>
             <div class="field"><label for="f_total_timeout_secs">总时长上限（秒）</label><input type="number" id="f_total_timeout_secs" /><div class="hint">单次请求整体超时。</div></div>
             <div class="field full">
@@ -595,7 +594,6 @@
     $('f_selected_model').value = c.upstream.selected_model;
     $('f_upload_from').value = c.upstream.upload_from;
     $('f_sign_secret').value = c.upstream.sign_secret;
-    $('f_max_context_chars').value = c.upstream.max_context_chars;
     $('f_stream_idle_timeout_secs').value = c.upstream.stream_idle_timeout_secs;
     $('f_total_timeout_secs').value = c.upstream.total_timeout_secs;
     $('f_is_networking').checked = !!c.upstream.is_networking;
@@ -625,7 +623,6 @@
         selected_model: $('f_selected_model').value.trim(),
         upload_from: $('f_upload_from').value.trim(),
         sign_secret: $('f_sign_secret').value.trim(),
-        max_context_chars: parseInt($('f_max_context_chars').value, 10) || 200000,
         stream_idle_timeout_secs: parseInt($('f_stream_idle_timeout_secs').value, 10) || 90,
         total_timeout_secs: parseInt($('f_total_timeout_secs').value, 10) || 900,
         is_networking: $('f_is_networking').checked,

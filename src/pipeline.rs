@@ -1,12 +1,12 @@
-//! 请求管线：规范请求 -> 上传双附件（上下文+工具定义）-> 新建上游会话（conversation_id 留空）
-//! -> 消费 SSE -> 工具块拆分 -> 结构化事件流。
+//! 请求管线：规范请求 -> 上传单个附件（工具定义 + 对话上下文合并）-> 新建上游会话
+//! （conversation_id 留空）-> 消费 SSE -> 工具块拆分 -> 结构化事件流。
 //!
 //! 每次调用都新建上游对话；得到回复后即结束（下次调用又是全新会话），
 //! 上游并发由信号量限制（默认最高 3）。
 
 use crate::context;
 use crate::error::GatewayError;
-use crate::proto::{CanonRequest, CanonToolCall};
+use crate::proto::{check_input_token_limit, estimate_prompt_tokens, CanonRequest, CanonToolCall};
 use crate::state::AppState;
 use crate::tools::{SplitPiece, ToolStreamSplitter};
 use crate::upstream::{self, SseDecoder, UploadedFile, UpstreamParser};
@@ -97,13 +97,12 @@ async fn pipeline_inner(
     tx: &mpsc::Sender<Result<StreamItem, GatewayError>>,
 ) -> Result<PipelineDone, GatewayError> {
     let cfg = state.config();
+    // 防御性校验：任何绕过协议入口直接调用管线的路径同样执行 130K 输入硬上限。
+    if let Err(e) = check_input_token_limit(estimate_prompt_tokens(canon)) {
+        return Err(e);
+    }
 
-    let tool_instr = crate::tools::instructions(
-        &canon.tools,
-        &canon.tool_choice_kind,
-        &canon.tool_choice_name,
-    );
-    // 附件模式下的格式约定（仅格式，Schema 在工具定义附件中）。
+    // 附件模式下的格式约定（仅格式，Schema 合并进上下文附件）。
     let tool_format_rules = if canon.tools.is_empty() {
         String::new()
     } else {
@@ -118,7 +117,8 @@ async fn pipeline_inner(
     } else {
         crate::tools::tools_document(&canon.tools)
     };
-    let doc = context::build_context_document(canon, cfg.upstream.max_context_chars);
+    // 工具定义与对话上下文合并为同一份附件文档（单附件上传）。
+    let doc = context::build_attachment_document(canon, &tools_doc);
     let selected_model = cfg.resolve_model(&canon.model);
     // 思考强度优先级：面板强制覆盖 > 客户端显式请求 > 面板默认。
     let effort = if !cfg.upstream.effort_override.is_empty() {
@@ -141,84 +141,39 @@ async fn pipeline_inner(
     let _lease = lease;
     eprintln!("[zmfd] upstream slot={slot} source={source} model={selected_model} effort={effort}");
 
-    // 3. 上下文投递（强制附件）：上下文按 max_attachment_chars 分片上传，
-    //    工具定义单独作为**前置**附件。没有内联模式；上传失败重试附件后返回错误。
+    // 3. 上下文投递（强制附件）：工具定义与对话历史全部合并进同一个附件，
+    //    不再拆分多个附件。没有内联模式；上传失败重试后返回错误。
     //
-    //    顺序很重要：上游可见窗口约 18 万字符且超出部分从**尾部**丢弃，
-    //    所以工具定义必须排在上下文之前，否则会被最先截掉。
+    //    附件内顺序：任务指令(Next step) -> 工具定义 -> 对话历史（新→旧）。
     let ts = now_ms();
     let mut uploaded: Vec<UploadedFile> = Vec::new();
-    let mut tools_doc_attached = true;
-    if !tools_doc.is_empty() {
-        match upload_attachment(
-            state,
-            &token,
-            &format!("tools-{ts}.md"),
-            tools_doc.clone().into_bytes(),
-            2,
-        )
-        .await
-        {
-            Ok(f) => uploaded.push(f),
-            Err(e) => {
-                // 仅工具 Schema 退回正文；对话上下文仍必须走附件。
-                tools_doc_attached = false;
-                eprintln!("[zmfd] 上传工具定义文件失败，Schema 随正文携带: {e}");
-            }
-        }
-    }
-    let context_parts = split_by_chars(&doc, cfg.upstream.max_attachment_chars);
-    let part_total = context_parts.len();
-    // 可观测性：记录实际投递规模。上游可见窗口约 18-21.5 万字符且丢尾部，
-    // 没有这行日志时无法判断「模型没读到」是截断还是模型自身问题。
+    let file = upload_attachment(
+        state,
+        &token,
+        &format!("context-{ts}.md"),
+        doc.clone().into_bytes(),
+        3,
+    )
+    .await?;
+    uploaded.push(file);
+    // 可观测性：记录实际投递规模。
     eprintln!(
-        "[zmfd] 上下文投递: doc_chars={} 分片={} 上限={} 工具定义附件={}",
+        "[zmfd] 上下文投递: doc_chars={} 单附件=1 含工具定义={}",
         doc.chars().count(),
-        part_total,
-        cfg.upstream.max_attachment_chars,
-        !tools_doc.is_empty() && tools_doc_attached
+        !tools_doc.is_empty()
     );
-    for (index, chunk) in context_parts.into_iter().enumerate() {
-        if chunk.trim().is_empty() {
-            continue;
-        }
-        let part_name = if index == 0 {
-            format!("context-{ts}.md")
-        } else {
-            format!("context-{ts}-part{}.md", index + 1)
-        };
-        // 分片内部写入显式编号与拼接说明：模型只读单个附件时也能知道
-        // 它属于同一份对话历史，避免把后续分片当成另一段独立对话。
-        let body = if part_total > 1 {
-            format!(
-                "<!-- conversation context, part {cur} of {total} -->\n\
-                 > This file is part {cur} of {total} of the same conversation history. \
-                 Concatenate all parts in order 1..{total}, then follow the \"Next step\" section at the top. \
-                 Do not treat a single part as the complete history.\n\n{chunk}",
-                cur = index + 1,
-                total = part_total,
-                chunk = chunk,
-            )
-        } else {
-            chunk
-        };
-        let file = upload_attachment(state, &token, &part_name, body.into_bytes(), 3).await?;
-        uploaded.push(file);
-    }
 
     // 3b. 客户端提交的多媒体附件（图片 / PDF / 文本文件）单独上传并挂在用户消息上。
+    //     注意：上下文+工具定义合并在 1 个文档附件里，多媒体仍走各自的文件附件。
     //     失败不影响主流程：正文里会留下说明，模型知道有附件没传上去。
     let media = upload_media_attachments(state, &token, &canon, &ts).await;
 
-    let instruction = if tools_doc_attached {
-        build_instruction_with_files(&uploaded, &tool_format_rules, &media)
-    } else {
-        // 工具定义附件上传失败：Schema 退回正文（完整指令段），上下文仍走附件。
-        let mut s = tool_instr.clone();
-        s.push_str("\n\n");
-        s.push_str(&build_instruction_with_files(&uploaded, "", &media));
-        s
-    };
+    let instruction = build_instruction_with_files(
+        &uploaded[0],
+        &tool_format_rules,
+        &media,
+        !tools_doc.is_empty(),
+    );
     let body = upstream::build_chat_body(
         &cfg.upstream,
         &instruction,
@@ -541,54 +496,32 @@ fn client_closed() -> GatewayError {
     GatewayError::new(499, "client_closed", "客户端已断开，已中止上游读取")
 }
 
-/// Message body for attachment mode: tool-call format rules + attachment manifest
-/// and reading order. The tool-definition file (named tools-*.md) comes first,
-/// followed by the context parts, then any user media attachments.
+/// Message body for attachment mode: tool-call format rules + single attachment
+/// manifest and reading order. The merged context file contains the tool
+/// definitions (if any) followed by the conversation history; user media
+/// attachments are listed separately.
 fn build_instruction_with_files(
-    files: &[UploadedFile],
+    context_file: &UploadedFile,
     tool_format_rules: &str,
     media: &[UploadedFile],
+    has_tools: bool,
 ) -> String {
     let mut s = String::new();
     if !tool_format_rules.is_empty() {
         s.push_str(tool_format_rules);
         s.push_str("\n\n");
     }
-    s.push_str(&format!(
-        "This request carries {} attached file(s). Read them in the order below:\n",
-        files.len()
-    ));
-    // Context parts = everything that is not a tools-* file, numbered in order.
-    let context_total = files
-        .iter()
-        .filter(|f| !f.file_name.starts_with("tools-"))
-        .count();
-    let mut context_index = 0usize;
-    for (i, f) in files.iter().enumerate() {
-        if f.file_name.starts_with("tools-") {
-            s.push_str(&format!(
-                "{}. 《{}》 — available tool definitions: names, descriptions and input schemas of every callable tool\n",
-                i + 1,
-                f.file_name
-            ));
-            continue;
-        }
-        context_index += 1;
-        if context_total > 1 {
-            s.push_str(&format!(
-                "{}. 《{}》 — conversation context, part {} of {}: concatenate all parts in order to get the full history\n",
-                i + 1,
-                f.file_name,
-                context_index,
-                context_total
-            ));
-        } else {
-            s.push_str(&format!(
-                "{}. 《{}》 — conversation context: the complete history of this call; the \"Next step\" section at the top states the current task\n",
-                i + 1,
-                f.file_name
-            ));
-        }
+    s.push_str("This request carries 1 context file:\n");
+    if has_tools {
+        s.push_str(&format!(
+            "1. 《{}》 — complete input for this call: the available tool definitions (names, descriptions and input schemas of every callable tool) followed by the conversation history (newest first). The \"Next step\" section at the top states the current task\n",
+            context_file.file_name
+        ));
+    } else {
+        s.push_str(&format!(
+            "1. 《{}》 — conversation context: the complete history of this call; the \"Next step\" section at the top states the current task\n",
+            context_file.file_name
+        ));
     }
     if !media.is_empty() {
         s.push_str(&format!(
@@ -600,7 +533,7 @@ fn build_instruction_with_files(
         }
     }
     s.push_str(
-        "\nReading order: first consult the \"available tool definitions\" file (if present) to learn each tool's input schema; then read every \"conversation context\" file in order (concatenate the parts if there are several — one part alone is not the full history) and identify the current task from the \"Next step\" section at the top; then either answer directly or emit tool call blocks as specified above.\nThere is no context beyond these files.\n",
+        "\nReading order: consult the \"Available tool definitions\" section inside the attached file (if present) to learn each tool's input schema; then read the conversation history and identify the current task from the \"Next step\" section at the top; then either answer directly or emit tool call blocks as specified above.\nThere is no context beyond these files.\n",
     );
     s
 }
@@ -711,62 +644,4 @@ async fn upload_attachment(
 fn debug_line(line: &str) {
     let trimmed: String = line.chars().take(240).collect();
     eprintln!("[zmfd][debug] {trimmed}");
-}
-
-/// 按字符数切分文本；尽量在换行处断开，避免把一行拦腰截断。
-fn split_by_chars(text: &str, max_chars: usize) -> Vec<String> {
-    if max_chars == 0 || text.chars().count() <= max_chars {
-        return vec![text.to_string()];
-    }
-    let mut parts: Vec<String> = Vec::new();
-    let mut current = String::new();
-    let mut count = 0usize;
-
-    for ch in text.chars() {
-        if count >= max_chars && ch == '\n' {
-            current.push(ch);
-            parts.push(std::mem::take(&mut current));
-            count = 0;
-            continue;
-        }
-        if count >= max_chars {
-            parts.push(std::mem::take(&mut current));
-            count = 0;
-        }
-        current.push(ch);
-        count += 1;
-    }
-    if !current.is_empty() {
-        parts.push(current);
-    }
-    parts
-}
-
-#[cfg(test)]
-mod tests {
-    use super::split_by_chars;
-
-    #[test]
-    fn split_keeps_all_content_and_respects_limit() {
-        let text: String = (0..500).map(|i| format!("第{i}行内容\n")).collect();
-        let parts = split_by_chars(&text, 100);
-        assert!(parts.len() > 1);
-        let rejoined: String = parts.concat();
-        assert_eq!(rejoined, text, "分片必须无损重组");
-        for part in &parts {
-            assert!(
-                part.chars().count() <= 100 + 1,
-                "分片超限: {}",
-                part.chars().count()
-            );
-        }
-    }
-
-    #[test]
-    fn split_handles_no_newline_and_empty() {
-        let parts = split_by_chars("abcdefghij", 3);
-        assert_eq!(parts.concat(), "abcdefghij");
-        assert!(split_by_chars("", 10).len() <= 1);
-        assert_eq!(split_by_chars("abc", 0), vec!["abc".to_string()]);
-    }
 }

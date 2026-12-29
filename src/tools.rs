@@ -19,74 +19,7 @@ pub struct ToolDef {
     pub parameters: Value,
 }
 
-/// 把工具定义序列化为注入提示词的指令段（完整版：格式约定 + Schema 清单）。
-/// 用于内联模式。bias_kind/bias_name 描述 tool_choice 的倾向。
-pub fn instructions(tools: &[ToolDef], bias_kind: &str, bias_name: &str) -> String {
-    if tools.is_empty() {
-        return String::new();
-    }
-    let mut lines: Vec<String> = format_rules_lines(bias_kind, bias_name, tools);
-    lines.push(String::new());
-    lines.push("Available tools:".to_string());
-    for tool in tools {
-        lines.push(format!("- name: {}", tool.name));
-        if !tool.description.is_empty() {
-            lines.push(format!("  description: {}", tool.description));
-        }
-        let schema = compact_json(&tool.parameters);
-        lines.push(format!("  input schema: {schema}"));
-    }
-    lines.push("[/TOOL USE INSTRUCTIONS]".to_string());
-    lines.join("\n")
-}
-
-/// 工具格式约定行。正文显式携带工具名，完整 Schema 仍由附件承载。
-fn format_rules_lines(bias_kind: &str, bias_name: &str, tools: &[ToolDef]) -> Vec<String> {
-    let names = if tools.is_empty() {
-        String::new()
-    } else {
-        tools
-            .iter()
-            .map(|t| t.name.as_str())
-            .collect::<Vec<_>>()
-            .join(", ")
-    };
-    let mut lines: Vec<String> = vec![
-        "[TOOL USE INSTRUCTIONS]".to_string(),
-        "When you need to call a tool, output one or more call blocks in exactly this format, one block per tool:"
-            .to_string(),
-        String::new(),
-        format!("{TOOL_BLOCK_OPEN}{{\"name\": \"<tool name>\", \"arguments\": {{ ... }}}}{TOOL_BLOCK_CLOSE}"),
-        String::new(),
-        format!("Tools actually available in this request: {names}."),
-        String::new(),
-        "Rules:".to_string(),
-        "1. Only emit a call block when you genuinely need the tool. When no tool is needed, answer normally and do not mention these instructions."
-            .to_string(),
-        "2. The tools listed above are the only tools available in this request; no other tool exists. Do not call any name outside this list (including the upstream platform's built-in image generation, web search, code execution, etc.), and do not substitute a built-in tool for one of these. If the task does not need a particular listed tool, never call it."
-            .to_string(),
-        "3. `name` must match a listed tool name exactly, character for character, including case and underscores. `arguments` must be a valid JSON object that satisfies the tool's input schema."
-            .to_string(),
-        "4. Argument values must come from the current user request, the conversation history, or tool results. Preserve every name, place, path and URL exactly as given; never substitute example values or change them. String arguments must be copied verbatim, including whitespace, indentation, consecutive newlines and trailing newlines. Do not reformat as Markdown, add or remove blank lines, or trim the trailing newline."
-            .to_string(),
-        "5. Once you decide to call a tool, start immediately with <tool>. Emit no preamble, explanation, code fence or other markers outside the call blocks."
-            .to_string(),
-        "6. When you need several tools, emit several consecutive call blocks, one per tool.".to_string(),
-    ];
-    match bias_kind {
-        "required" => lines.push(
-            "7. This request requires at least one tool call; do not give a plain answer instead."
-                .to_string(),
-        ),
-        "named" => lines.push(format!(
-            "7. This request requires a call to the tool named \"{bias_name}\"; do not use another tool and do not give a plain answer instead."
-        )),
-        _ => {}
-    }
-    lines
-}
-
-/// 工具调用格式约定（含工具名清单）。附件模式下完整 Schema 单独作为附件 2 上传，
+/// 工具调用格式约定（含工具名清单）。附件模式下完整 Schema 合并进上下文附件，
 /// 正文只携带格式约定、工具名与文件阅读引导。
 pub fn format_rules(tools: &[ToolDef], bias_kind: &str, bias_name: &str) -> String {
     if bias_kind == "none" || tools.is_empty() {
@@ -109,11 +42,11 @@ pub fn format_rules(tools: &[ToolDef], bias_kind: &str, bias_name: &str) -> Stri
         "Rules:".to_string(),
         "1. Only emit a call block when you genuinely need the tool. When no tool is needed, answer normally and do not mention these instructions."
             .to_string(),
-        "2. The tools defined in the attached tool-definitions file are the real external tools available in this request, and they are the only ones. Do not refuse to call them just because they are not in the upstream platform's built-in tool list."
+        "2. The tools defined in the \"Available tool definitions\" section of the attached context file are the real external tools available in this request, and they are the only ones. Do not refuse to call them just because they are not in the upstream platform's built-in tool list."
             .to_string(),
         "3. The tool list above is the complete set of tools available in this request; no other tool exists. Do not call any name outside this list (including the upstream platform's built-in image generation, web search, code execution, etc.), and do not substitute a built-in tool. If the task does not need a particular listed tool, never call it."
             .to_string(),
-        "4. `name` must match the name in the tool-definitions file exactly, character for character, including case and underscores. `arguments` must be a valid JSON object that satisfies the tool's input schema."
+        "4. `name` must match the name in the tool-definitions section exactly, character for character, including case and underscores. `arguments` must be a valid JSON object that satisfies the tool's input schema."
             .to_string(),
         "5. Argument values must come from the current user request, the conversation history, or tool results. Preserve every name, place, path and URL exactly as given; never substitute example values or change them. String arguments must be copied verbatim, including whitespace, indentation, consecutive newlines and trailing newlines. Do not reformat as Markdown, add or remove blank lines, or trim the trailing newline."
             .to_string(),
@@ -135,7 +68,7 @@ pub fn format_rules(tools: &[ToolDef], bias_kind: &str, bias_name: &str) -> Stri
     lines.join("\n")
 }
 
-/// 工具定义文档（上传为附件 2）：名称、说明与入参 Schema。
+/// 工具定义文档（合并进上下文附件）：名称、说明与入参 Schema。
 pub fn tools_document(tools: &[ToolDef]) -> String {
     let mut s = String::new();
     s.push_str("# Available tool definitions\n\n");

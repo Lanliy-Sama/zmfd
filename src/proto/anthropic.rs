@@ -6,7 +6,7 @@ use crate::pipeline::{self, StreamItem};
 use crate::proto::*;
 use crate::state::AppState;
 use crate::tools::ToolDef;
-use crate::util::{estimate_tokens, uuid_hex};
+use crate::util::uuid_hex;
 use axum::body::Bytes;
 use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -228,20 +228,6 @@ pub fn parse(body: &Value, cfg: &Config) -> Result<CanonRequest, GatewayError> {
     Ok(canon)
 }
 
-fn estimate_prompt_tokens(canon: &CanonRequest) -> u32 {
-    let mut total: u64 = 0;
-    for m in &canon.messages {
-        total += estimate_tokens(&m.content) as u64;
-        for c in &m.tool_calls {
-            total += estimate_tokens(&c.arguments) as u64;
-        }
-    }
-    for t in &canon.tools {
-        total += estimate_tokens(&t.description) as u64;
-    }
-    total as u32
-}
-
 pub async fn handle(state: Arc<AppState>, body_bytes: Bytes) -> Response {
     let cfg = state.config();
     let body: Value = match serde_json::from_slice(&body_bytes) {
@@ -253,6 +239,9 @@ pub async fn handle(state: Arc<AppState>, body_bytes: Bytes) -> Response {
         Err(e) => return json_error(&e),
     };
     let prompt_est = estimate_prompt_tokens(&canon);
+    if let Err(e) = check_input_token_limit(prompt_est) {
+        return json_error(&e);
+    }
 
     if canon.stream {
         let (out_tx, out_rx) = mpsc::channel::<Result<ByteBuf, io::Error>>(64);

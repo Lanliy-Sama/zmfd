@@ -5,7 +5,38 @@ pub mod responses_api;
 
 use crate::error::GatewayError;
 use crate::tools::ToolDef;
+use crate::util::estimate_tokens;
 use serde_json::Value;
+
+/// 输入端硬编码 token 上限：调用请求的输入 token 估算值超过该值直接返回错误。
+pub const MAX_INPUT_TOKENS: u32 = 130_000;
+
+/// 校验输入端 token 数是否超过硬编码上限。
+pub fn check_input_token_limit(prompt_est: u32) -> Result<(), GatewayError> {
+    if prompt_est > MAX_INPUT_TOKENS {
+        return Err(GatewayError::bad_request(format!(
+            "输入 token 数 {prompt_est} 超过上限 {MAX_INPUT_TOKENS}，请减少上下文后再试"
+        )));
+    }
+    Ok(())
+}
+
+/// 本地估算规范请求的输入 token 数（消息正文、工具调用参数、工具名/说明/Schema）。
+pub fn estimate_prompt_tokens(canon: &CanonRequest) -> u32 {
+    let mut total: u64 = 0;
+    for m in &canon.messages {
+        total += u64::from(estimate_tokens(&m.content));
+        for c in &m.tool_calls {
+            total += u64::from(estimate_tokens(&c.arguments));
+        }
+    }
+    for t in &canon.tools {
+        total += u64::from(estimate_tokens(&t.name));
+        total += u64::from(estimate_tokens(&t.description));
+        total += u64::from(estimate_tokens(&t.parameters.to_string()));
+    }
+    total.min(u64::from(u32::MAX)) as u32
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Role {
@@ -438,4 +469,33 @@ pub fn resolve_effort(body: &Value, model: &str, default_effort: &str) -> String
         return "high".to_string();
     }
     default_effort.to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn input_token_limit_is_hard_coded_at_130000() {
+        assert_eq!(MAX_INPUT_TOKENS, 130_000);
+        assert!(check_input_token_limit(130_000).is_ok(), "等于上限应放行");
+        let err = check_input_token_limit(130_001).expect_err("超过上限应报错");
+        assert_eq!(err.status, 400);
+        assert!(err.message.contains("130001"));
+        assert!(err.message.contains("130000"));
+    }
+
+    #[test]
+    fn estimate_prompt_tokens_counts_messages_and_tools() {
+        let mut canon = CanonRequest::new_empty("glm-5.3");
+        canon.messages.push(CanonMessage::simple(Role::User, "你好"));
+        let without_tools = estimate_prompt_tokens(&canon);
+        canon.tools.push(ToolDef {
+            name: "Bash".to_string(),
+            description: "run a command".to_string(),
+            parameters: serde_json::json!({"type": "object"}),
+        });
+        let with_tools = estimate_prompt_tokens(&canon);
+        assert!(with_tools > without_tools, "工具定义应计入输入 token");
+    }
 }
