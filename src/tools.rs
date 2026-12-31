@@ -1145,8 +1145,9 @@ mod tests {
     fn splitter_bounds_unclosed_tool_buffer() {
         let mut sp = ToolStreamSplitter::new(vec!["Bash".to_string()]);
         let huge = "x".repeat(MAX_TOOL_BUFFER_BYTES + 1024);
-        let mut pieces = sp.feed(format!("<tool>{{\"name\":\"Bash\",\"arguments\":{{\"data\":\"{huge}\""));
-        pieces.extend(sp.feed("正常正文".to_string()));
+        let raw = format!("<tool>{{\"name\":\"Bash\",\"arguments\":{{\"data\":\"{huge}\"");
+        let mut pieces = sp.feed(&raw);
+        pieces.extend(sp.feed("正常正文"));
         pieces.extend(sp.flush());
         let text: String = pieces
             .iter()
