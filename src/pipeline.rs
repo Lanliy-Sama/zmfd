@@ -369,6 +369,14 @@ async fn pipeline_inner(
         }
     }
 
+    if splitter.rejected_foreign() > 0 {
+        eprintln!(
+            "[zmfd] 已丢弃 {} 个上游内置/未知工具调用块（本次客户端可用工具: {:?}）",
+            splitter.rejected_foreign(),
+            canon.known_tool_names()
+        );
+    }
+
     // 实时增量已全部转发；这里只冲刷跨分片工具块残留的缓冲。
     for piece in splitter.flush() {
         match piece {

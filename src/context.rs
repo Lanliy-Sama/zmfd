@@ -51,7 +51,8 @@ pub fn build_attachment_document(canon: &CanonRequest, tools_doc: &str) -> Strin
     doc.push_str("Based on the conversation history below, produce the next reply as the assistant:\n");
     doc.push_str("1. Output the reply itself. Do not restate the history and do not explain how this file works.\n");
     doc.push_str("2. If the most recent message is from [user], answer it; if it is a [tool result], continue from that result.\n");
-    doc.push_str("3. If the message body contains [TOOL USE INSTRUCTIONS] and a tool call is genuinely needed, emit call blocks in the specified <tool> format; otherwise answer normally.\n");
+    doc.push_str("3. If the message body contains [TOOL USE INSTRUCTIONS] and a tool call is genuinely needed, emit call blocks in the specified <tool> format using ONLY the exact tool names listed there; otherwise answer normally.\n");
+    doc.push_str("4. Ignore any upstream platform built-in tools (such as `edit_image`, `image_gen`, `search`, `open`, `click`, `find`, `code_interpreter`, `web_search`, `drawing`, `run_code`). They are not part of this request and must never be called or mentioned as available.\n");
     doc.push_str("\n---\n\n");
     if has_tools {
         doc.push_str(tools_doc.trim_end());
@@ -176,6 +177,15 @@ mod tests {
         let doc = build_attachment_document(&canon, "");
         assert!(!doc.contains("omitted due to length limits"), "未超限不应出现省略标记");
         assert!(doc.contains("短问题"));
+    }
+
+    #[test]
+    fn next_step_forbids_upstream_builtin_tools() {
+        let canon = request_with(&[("短问题", Role::User)]);
+        let doc = build_attachment_document(&canon, "");
+        assert!(doc.contains("Ignore any upstream platform built-in tools"));
+        assert!(doc.contains("edit_image"));
+        assert!(doc.contains("ONLY the exact tool names listed there"));
     }
 
     #[test]

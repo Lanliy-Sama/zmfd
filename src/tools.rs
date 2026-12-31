@@ -12,6 +12,41 @@ pub const TOOL_BLOCK_CLOSE: &str = "</tool>";
 pub const TOOL_CALL_OPEN: &str = "<tool_call";
 pub const TOOL_CALL_CLOSE: &str = "</tool_call>";
 
+/// 长程任务中单个未闭合工具块的最大缓冲字节数：超过后按草稿丢弃，
+/// 防止上游截断/漏写闭标签时缓冲无限增长、吞掉后续全部正文。
+const MAX_TOOL_BUFFER_BYTES: usize = 256 * 1024;
+/// 无标签 JSON 对象持留窗口（字节）：超过此长度的正文直接实时转发，
+/// 不再当成「可能丢失标签的工具调用」缓冲。
+const MAX_UNTAGGED_TOOL_SPAN: usize = 16 * 1024;
+
+/// 上游普通对话分支自身携带的网页端内置工具名（search / open / click /
+/// find / edit_image 等，见上游 `show_type: mc_tool_think2` 帧）。
+/// 这些工具**不在**客户端 tools[] 清单里，模型却会在思考链里当成可用工具。
+/// 校验时除了与客户端清单精确匹配外，还必须排除这些内置名，避免被模糊
+/// 匹配纠偏成相似客户端工具（例如 edit_image -> Edit / edit_file）。
+const UPSTREAM_BUILTIN_TOOLS: &[&str] = &[
+    "edit_image",
+    "search",
+    "open",
+    "click",
+    "find",
+    "image_gen",
+    "generate_image",
+    "code_interpreter",
+    "web_search",
+    "drawing",
+    "run_code",
+];
+
+/// 判断工具名是否属于上游内置工具（忽略大小写与常见分隔符差异）。
+fn is_upstream_builtin(name: &str) -> bool {
+    let norm: String = name
+        .chars()
+        .map(|c| if c == '-' || c == ' ' { '_' } else { c.to_ascii_lowercase() })
+        .collect();
+    UPSTREAM_BUILTIN_TOOLS.iter().any(|b| norm == *b)
+}
+
 #[derive(Debug, Clone)]
 pub struct ToolDef {
     pub name: String,
@@ -44,9 +79,9 @@ pub fn format_rules(tools: &[ToolDef], bias_kind: &str, bias_name: &str) -> Stri
             .to_string(),
         "2. The tools defined in the \"Available tool definitions\" section of the attached context file are the real external tools available in this request, and they are the only ones. Do not refuse to call them just because they are not in the upstream platform's built-in tool list."
             .to_string(),
-        "3. The tool list above is the complete set of tools available in this request; no other tool exists. Do not call any name outside this list (including the upstream platform's built-in image generation, web search, code execution, etc.), and do not substitute a built-in tool. If the task does not need a particular listed tool, never call it."
+        "3. The tool list above is the complete set of tools available in this request; no other tool exists. Do not invoke, mention as callable, or substitute ANY upstream platform built-in tool — especially `edit_image`, `image_gen`, `search`, `open`, `click`, `find`, `code_interpreter`, `web_search`, `drawing`, or `run_code`. Those names are NOT tools in this request even if the upstream web UI or your reasoning mentions them; a call block with any such name is invalid and is discarded by the gateway. If a task appears to need one of them, either use a listed tool from the exact list above or explain that no such tool is available."
             .to_string(),
-        "4. `name` must match the name in the tool-definitions section exactly, character for character, including case and underscores. `arguments` must be a valid JSON object that satisfies the tool's input schema."
+        "4. `name` must match one of the names in the exact list above, character for character, including case and underscores. Never invent, abbreviate, or fuzzy-match a tool name, and never call a built-in tool with a similar name. `arguments` must be a valid JSON object that satisfies that tool's input schema."
             .to_string(),
         "5. Argument values must come from the current user request, the conversation history, or tool results. Preserve every name, place, path and URL exactly as given; never substitute example values or change them. String arguments must be copied verbatim, including whitespace, indentation, consecutive newlines and trailing newlines. Do not reformat as Markdown, add or remove blank lines, or trim the trailing newline."
             .to_string(),
@@ -114,6 +149,8 @@ pub struct ToolStreamSplitter {
     /// 被丢弃的疑似工具草稿字节数（收集期不完整/畸形调用块）。
     /// 管线据此区分「上游确实没内容」与「上游写了残块」。
     dropped_drafts: usize,
+    /// 被丢弃的清单外/上游内置工具调用块数量（用于明确诊断与日志）。
+    rejected_foreign: usize,
 }
 
 impl ToolStreamSplitter {
@@ -122,6 +159,7 @@ impl ToolStreamSplitter {
             known_names,
             buffer: String::new(),
             dropped_drafts: 0,
+            rejected_foreign: 0,
         }
     }
 
@@ -130,8 +168,20 @@ impl ToolStreamSplitter {
         self.dropped_drafts
     }
 
+    /// 已丢弃的清单外/上游内置工具调用块数量。
+    pub fn rejected_foreign(&self) -> usize {
+        self.rejected_foreign
+    }
+
     pub fn feed(&mut self, text: &str) -> Vec<SplitPiece> {
         self.buffer.push_str(text);
+        // 长程防护：未闭合调用块超过缓冲上限时按草稿丢弃，避免上游漏写闭标签
+        // 或异常输出导致缓冲无限增长，把后续所有正文吞掉。
+        if self.buffer.len() > MAX_TOOL_BUFFER_BYTES {
+            self.dropped_drafts += self.buffer.len();
+            self.buffer.clear();
+            return Vec::new();
+        }
         self.drain(false)
     }
 
@@ -201,12 +251,25 @@ impl ToolStreamSplitter {
 
             let body = self.buffer[open_tag_end..close_start].to_string();
             let mut calls: Vec<ParsedToolCall> = Vec::new();
+            let mut rejected_foreign = false;
             if let Some(call) = parse_tool_block(&body, &self.known_names) {
                 calls.push(call);
             } else {
-                // 畸形块：模型可能把多个调用塞进同一段标签，或写丢了中间的
-                // 闭标签。扫描整个区间内所有平衡 JSON 对象逐个抢救。
-                calls = scan_tool_calls(&self.buffer[..close_end], &self.known_names);
+                // 块内 JSON 无法按单对象解析：先判断是否是「内容完整但名称非法」
+                // 的上游内置/未知工具调用。若是，立即整块丢弃，不能一直缓冲到
+                // 流结束（否则后续正常正文会被这个死块一起吞掉，长程任务直接失声）。
+                rejected_foreign = rejected_foreign_block(&body);
+                if !rejected_foreign {
+                    // 畸形块：模型可能把多个调用塞进同一段标签，或写丢了中间的
+                    // 闭标签。扫描整个区间内所有平衡 JSON 对象逐个抢救。
+                    calls = scan_tool_calls(&self.buffer[..close_end], &self.known_names);
+                }
+            }
+            if rejected_foreign {
+                self.dropped_drafts += close_end;
+                self.rejected_foreign += 1;
+                self.buffer.drain(..close_end);
+                continue;
             }
             if calls.is_empty() {
                 // 块内 JSON 仍无法抢救时，保留到收尾；不要边流边把疑似
@@ -247,13 +310,17 @@ impl ToolStreamSplitter {
                 }
                 return out;
             }
-            // 标签完全丢失但出现了疑似工具对象时，同样持留到收尾抢救。
+            // 标签完全丢失但出现了疑似工具对象时，同样持留到收尾抢救；
+            // 但只对「靠近流末尾」的短片段持留，避免长程回复中引用一段普通
+            // JSON 示例（含 name/arguments 键）就把整段正文一直缓冲到流结束。
             if let Some(suspect) = likely_tool_object_start(&self.buffer) {
-                if suspect > 0 {
-                    out.push(SplitPiece::Text(self.buffer[..suspect].to_string()));
-                    self.buffer.drain(..suspect);
+                if suspect + MAX_UNTAGGED_TOOL_SPAN >= self.buffer.len() {
+                    if suspect > 0 {
+                        out.push(SplitPiece::Text(self.buffer[..suspect].to_string()));
+                        self.buffer.drain(..suspect);
+                    }
+                    return out;
                 }
-                return out;
             }
 
             // 块外正文即时交付，只持留可能是开标签前缀的尾部。
@@ -275,6 +342,19 @@ impl ToolStreamSplitter {
         }
         out
     }
+}
+
+/// 判断一个已闭合的工具块是否为「结构完整但工具名不在客户端清单」的调用。
+/// 用于区分「上游内置工具误调（立即丢弃）」与「JSON 畸形（继续抢救/缓冲）」。
+fn rejected_foreign_block(body: &str) -> bool {
+    let trimmed = body.trim();
+    let Ok(Value::Object(map)) = serde_json::from_str::<Value>(trimmed) else {
+        return false;
+    };
+    // parse_tool_block 已返回 None，而这里 JSON 完整且带 name/arguments，
+    // 说明必然是工具名被拒绝（未知或上游内置工具）。
+    map.get("name").and_then(Value::as_str).is_some()
+        && map.contains_key("arguments")
 }
 
 /// 解析一个工具块体：{"name": ..., "arguments": ...}。
@@ -347,8 +427,15 @@ fn json_object_with(key: &str, value: &Value) -> Value {
     Value::Object(map)
 }
 
-/// 工具名匹配：精确 -> 忽略大小写 -> 相似度 >= 0.72 的模糊匹配。
+/// 工具名匹配：精确 -> 忽略大小写 -> 高相似度模糊匹配（>= 0.85）。
+///
+/// 上游内置工具名（如 edit_image）一律拒绝，绝不进入模糊匹配路径；
+/// 相似度阈值从 0.72 提高到 0.85，防止把清单外的名字纠偏到语义无关的工具。
 fn match_tool_name(requested: &str, known: &[String]) -> Option<String> {
+    if is_upstream_builtin(requested) {
+        eprintln!("[zmfd] 拒绝上游内置工具名调用: {requested:?}");
+        return None;
+    }
     for name in known {
         if name == requested {
             return Some(name.clone());
@@ -360,12 +447,11 @@ fn match_tool_name(requested: &str, known: &[String]) -> Option<String> {
             return Some(name.clone());
         }
     }
-    // 模糊匹配取相似度最高的工具，而不是第一个过阈值的：
-    // 多个相近工具名时，先到先得可能把拼错的调用绑到无关工具上。
+    // 模糊匹配取相似度最高且唯一明显胜出的工具，避免多个相近工具名误绑。
     let mut best: Option<(f64, &String)> = None;
     for name in known {
         let score = similarity(&name.to_lowercase(), &lower);
-        if score >= 0.72 && best.map_or(true, |(top, _)| score > top) {
+        if score >= 0.85 && best.map_or(true, |(top, _)| score > top) {
             best = Some((score, name));
         }
     }
@@ -1002,17 +1088,71 @@ mod tests {
         assert_eq!(names, vec!["write_file", "Bash"]);
     }
 
- #[test]
- fn unknown_tool_name_is_dropped_not_fuzzy_bound() {
-    // 清单外工具名不得被模糊绑定为相近的已知工具（误调防护回归）。
-    let raw = "<tool>{\"name\":\"upload_image\",\"arguments\":{\"url\":\"https://x/y.png\"}}</tool>";
-    let mut sp = ToolStreamSplitter::new(vec!["get_weather".to_string(), "read_image_file".to_string()]);
-    let mut pieces = sp.feed(raw);
-    pieces.extend(sp.flush());
-    let tools = pieces
-        .iter()
-        .filter(|p| matches!(p, SplitPiece::Tool(_)))
-        .count();
-    assert_eq!(tools, 0, "未知工具名应整体丢弃");
- }
+    #[test]
+    fn unknown_tool_name_is_dropped_not_fuzzy_bound() {
+        // 清单外工具名不得被模糊绑定为相近的已知工具（误调防护回归）。
+        let raw = "<tool>{\"name\":\"upload_image\",\"arguments\":{\"url\":\"https://x/y.png\"}}</tool>";
+        let mut sp = ToolStreamSplitter::new(vec!["get_weather".to_string(), "read_image_file".to_string()]);
+        let mut pieces = sp.feed(raw);
+        pieces.extend(sp.flush());
+        let tools = pieces
+            .iter()
+            .filter(|p| matches!(p, SplitPiece::Tool(_)))
+            .count();
+        assert_eq!(tools, 0, "未知工具名应整体丢弃");
+    }
+
+    #[test]
+    fn upstream_builtin_edit_image_is_never_fuzzy_bound() {
+        // 上游内置工具名（edit_image 等）即使客户端有 Edit/edit_file 也必须丢弃，
+        // 否则会把上游误调伪装成客户端工具的真实调用。
+        for name in ["edit_image", "Edit_Image", "edit-image", "EDIT_IMAGE", "search", "code_interpreter"] {
+            assert!(is_upstream_builtin(name), "{name} 应识别为上游内置工具");
+            assert!(
+                match_tool_name(name, &["Edit".to_string(), "edit_file".to_string(), "Bash".to_string()]).is_none(),
+                "{name} 不得被绑定到任何客户端工具"
+            );
+        }
+        // 客户端真实工具精确匹配不受影响。
+        assert_eq!(
+            match_tool_name("Edit", &["Edit".to_string(), "edit_file".to_string()]),
+            Some("Edit".to_string())
+        );
+    }
+
+    #[test]
+    fn splitter_rejects_builtin_tool_call_block_without_swallowing_following_text() {
+        // 关键回归：上游 edit_image 误调必须即时丢弃，不能一直缓冲到流结束
+        // 把后续正常回答一起吞掉（长程任务失声的根因）。
+        let raw = "先修图<tool>{\"name\":\"edit_image\",\"arguments\":{\"prompt\":\"make it nicer\"}}</tool>后文正常回答";
+        let mut sp = ToolStreamSplitter::new(vec!["Edit".to_string(), "Bash".to_string()]);
+        let mut pieces = sp.feed(raw);
+        pieces.extend(sp.flush());
+        let tools: Vec<&ParsedToolCall> = pieces
+            .iter()
+            .filter_map(|p| if let SplitPiece::Tool(t) = p { Some(t) } else { None })
+            .collect();
+        assert_eq!(tools.len(), 0, "上游内置工具调用必须丢弃");
+        assert_eq!(sp.rejected_foreign(), 1);
+        let text: String = pieces
+            .iter()
+            .filter_map(|p| if let SplitPiece::Text(t) = p { Some(t.clone()) } else { None })
+            .collect();
+        assert_eq!(text, "先修图后文正常回答", "后续正文不得被误调块吞掉");
+    }
+
+    #[test]
+    fn splitter_bounds_unclosed_tool_buffer() {
+        let mut sp = ToolStreamSplitter::new(vec!["Bash".to_string()]);
+        let huge = "x".repeat(MAX_TOOL_BUFFER_BYTES + 1024);
+        let mut pieces = sp.feed(format!("<tool>{{\"name\":\"Bash\",\"arguments\":{{\"data\":\"{huge}\""));
+        pieces.extend(sp.feed("正常正文".to_string()));
+        pieces.extend(sp.flush());
+        let text: String = pieces
+            .iter()
+            .filter_map(|p| if let SplitPiece::Text(t) = p { Some(t.clone()) } else { None })
+            .collect();
+        assert_eq!(text, "正常正文", "超限未闭合草稿应被丢弃且不吞后续正文");
+        assert!(sp.dropped_drafts() > 0);
+    }
 }
